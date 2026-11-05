@@ -158,6 +158,11 @@ decodes it with the native WebCodecs API. The bridge uses only the Python
 standard library. It is restricted to the public console origin and local
 development origins. A custom origin can be added with `--allowed-origin`.
 
+`start-scope-bridge.cmd` prefers Python 3.12, then falls back to the default
+Python 3 launcher, and finally to the `python` command in PATH. Python 3.14 is
+also compatible with the bridge, so it is not necessary to make 3.12 the
+system-wide default interpreter.
+
 The default local bridge base address is:
 
 ```text
