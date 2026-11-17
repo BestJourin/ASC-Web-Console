@@ -5,6 +5,7 @@ echo Starting the local RIGOL MHO 5054 scope bridge...
 echo Scope IP: 192.168.110.10
 echo Video: H.264 on port 9001 through the local bridge
 echo Generator: DG4102 at 192.168.110.11 via SCPI port 5555
+echo Scope captures: %~dp0runs
 echo Keep this window open while using the live scope display.
 echo.
 

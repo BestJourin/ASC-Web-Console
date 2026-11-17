@@ -1,6 +1,7 @@
 'use strict';
 
-const WEB_CONSOLE_BUILD = '20261105-rigol-secure-manual';
+const WEB_CONSOLE_BUILD = '20261117-capture-10k';
+const DEFAULT_SCOPE_CAPTURE_FOLDER = 'D:\\时维\\ASC-Web-Console\\runs';
 
 const UUIDS = {
   ascService: '41534300-7a6d-4ef9-9c6b-5c5940000001',
@@ -25,12 +26,21 @@ const AUTOMATION_SIVY_TIMEOUT_MS = 30000;
 const DEFAULT_SCOPE_IP = '192.168.110.10';
 const DEFAULT_SCOPE_MAC = '00:19:AF:AD:06:A4';
 const DEFAULT_SCOPE_PORT = 5025;
+const SCOPE_STREAM_IDLE_MS = 5000;
+const SCOPE_STREAM_WATCHDOG_MS = 250;
+const SCOPE_HEARTBEAT_INTERVAL_MS = 2000;
+const DEFAULT_SCOPE_CHANNEL_SETTINGS = Object.freeze({
+  2: Object.freeze({ scale: 100, scaleUnit: '0.001', offset: -2.7, offsetUnit: '1' }),
+  3: Object.freeze({ scale: 1, scaleUnit: '1', offset: -250, offsetUnit: '0.001' }),
+  4: Object.freeze({ scale: 1, scaleUnit: '1', offset: -2.6, offsetUnit: '1' }),
+});
 const DEFAULT_GENERATOR_IP = '192.168.110.11';
 const DEFAULT_GENERATOR_PORT = 5555;
 const DEFAULT_SCOPE_BRIDGE_URL = 'ws://127.0.0.1:8765';
 const SCOPE_SETTINGS_STORAGE_KEY = 'sivy-rigol-scope-settings';
 const SCOPE_ACCESS_KEY_STORAGE_KEY = 'sivy-rigol-bridge-access-key';
 const GENERATOR_SETTINGS_STORAGE_KEY = 'sivy-rigol-generator-settings';
+const SUPPLY_SETTINGS_STORAGE_KEY = 'sivy-spd3303x-settings';
 
 const CTRL = {
   POWER_OFF: 0x01,
@@ -179,6 +189,8 @@ const SMP_RC_NAMES = {
 };
 
 const state = {
+  instrumentsOffBusy: false,
+  instrumentsOffStatus: null,
   device: null,
   server: null,
   chars: {},
@@ -225,12 +237,30 @@ const state = {
     running: false,
     currentStep: null,
   },
+  supply: { busy: false, status: null, output: null },
   scope: {
     source: 'video',
+    connectionWanted: false,
+    connectionSession: 0,
+    reconnectTimer: null,
+    reconnectAttempts: 0,
+    heartbeatTimer: null,
+    lastMessageAt: 0,
+    streamOpenedAt: 0,
+    lastHeartbeatAt: 0,
+    lastFrameAt: null,
+    videoNeedsKeyFrame: true,
+    streamError: '',
+    previewRequest: null,
+    previewActive: false,
+    lastPreviewAt: null,
+    lastPreviewAttemptAt: -Infinity,
+    videoParameterSets: {},
+    settingsBusy: false,
+    captureBusy: false,
+    captureDirectory: null,
+    captureStatus: null,
     socket: null,
-    keepConnected: false,
-    reconnectTimer: 0,
-    reconnectAttempt: 0,
     frame: null,
     screenshot: null,
     frameCount: 0,
@@ -238,10 +268,10 @@ const state = {
     videoGeneration: 0,
     videoQueue: [],
     videoPumping: false,
-    videoParameterBytes: null,
     videoFrameCount: 0,
     videoFpsCounter: { startedAt: performance.now(), frames: 0, fps: 0 },
     pendingVideoFrame: null,
+    lastVideoFrame: null,
     videoFrameRequest: 0,
   },
 };
@@ -255,6 +285,36 @@ const scopeCtx = scopeCanvas.getContext('2d');
 
 const LANGUAGE_STORAGE_KEY = 'sivy-asc-console-language';
 const LANGUAGE_TEXT_EN = Object.freeze({
+  '仪器输出与采集控制': 'Instrument output and acquisition control',
+  '一键关闭输出并暂停': 'Disable outputs and stop acquisition',
+  '关闭 DG4102 两路输出、SPD3303X 三路输出与定时器，暂停并断开示波器；已连接的 ASC 发送断电指令后断开 BLE。此操作不会切断三台仪器的交流供电；真正断电需要可控插座或网络 PDU，当前尚未配置。': 'Disable both DG4102 outputs and all SPD3303X outputs and timers; stop and disconnect the scope. Send power-off to a connected ASC, then disconnect BLE. This does not disconnect AC power to the three instruments. AC power control requires a controllable outlet or network PDU; none is configured.',
+  '连接中断 · 自动重连中': 'Connection lost · Reconnecting',
+  '画面连接已打开 · 等待首帧': 'Screen connection open · Waiting for first frame',
+  '示波器在线 · 视频更新中': 'Scope online · Video updating',
+  '示波器在线 · 截图更新中': 'Scope online · Screenshots updating',
+  '实时截图更新中 · 视频恢复中': 'Live screenshots · Recovering video',
+  '画面连接异常 · 正在恢复': 'Screen connection error · Recovering',
+  '画面未更新 · 正在恢复': 'Screen not updating · Recovering',
+  '等待 H.264 视频流': 'Waiting for H.264 video',
+  '视频解码失败': 'Video decoding failed',
+  '视频数据错误': 'Invalid video data',
+  '示波器连接失败': 'Scope connection failed',
+  'RIGOL 待连接': 'RIGOL disconnected',
+  '示波器已断开': 'Scope disconnected',
+  '尚无数据帧': 'No data frames',
+  '示波器采集控制': 'Scope acquisition control',
+  '运行 / 暂停（Run/Stop）': 'Run / Stop',
+  '单次触发（Single）': 'Single',
+  '读取采集状态': 'Read acquisition status',
+  '后续采集点数（每通道）': 'Points per channel for new acquisitions',
+  '1 万点（默认，脉冲有无测试）': '10,000 (default, pulse presence tests)',
+  '10 万点（较多波形细节）': '100,000 (more waveform detail)',
+  '100 万点（精细波形）': '1,000,000 (fine waveform detail)',
+  '保持仪器设置': 'Keep instrument setting',
+  '点数在本页启动新采集或 Single 前写入并回读；切换选项不会立即操作仪器。暂停和保存保留当前记录的全部原始点。1 万点适合当前约 120 ns 主脉冲的有无判断，不适合精确测宽或数纳秒尖峰；改变时基或脉冲变窄后需重新确认。':
+    'Points are set and verified before starting a new acquisition or Single from this page. Changing this option does not operate the instrument immediately. Stop and save preserve every original point in the current record. 10,000 points suit presence tests for the current roughly 120 ns main pulses, not precise width measurements or few-nanosecond spikes. Recheck after changing the timebase or testing narrower pulses.',
+  '每次暂停后回读信号发生器 CH1、CH2 的实际配置，写入同一 JSON 测试记录；读取失败会记录原因并提示，示波器数据仍保存。': 'After stopping, read back actual generator settings for CH1 and CH2 into the same JSON record. A failed readback is recorded and reported; scope data is still saved.',
+  'Run/Stop 按仪器当前状态切换；Single 等待一次触发后停止，不会强制触发。状态为点击时回读。': 'Run/Stop toggles the actual instrument state. Single waits for one trigger and then stops. Status is sampled when clicked.',
   'Sivy ASC 寄存器控制台': 'Sivy ASC Register Console',
   'Sivy ASC 寄存器位域配置': 'Sivy ASC Register Bitfield Configuration',
   'ASC 寄存器控制台': 'ASC Register Console',
@@ -365,14 +425,14 @@ const LANGUAGE_TEXT_EN = Object.freeze({
   '选择 OTA 文件': 'Choose OTA file',
   '重启': 'Restart', '事件': 'Events', '0x3：1x（默认）': '0x3: 1x (default)',
   '一键自动测试': 'One-Click Automatic Test', '一键连接并测试': 'Connect and run all tests',
-  '依次连接 Sivy 蓝牙设备、执行 I²C 参考测试，并只配置 CH0 的 32 mV 阈值。 浏览器出于安全限制要求在选择器中人工点选一次 Sivy 设备，其余步骤自动完成。':
-    'Connect to the Sivy Bluetooth device, run the I²C reference test, and configure only CH0 with a 32 mV threshold. Browser security requires selecting the Sivy device once in the picker; all remaining steps run automatically.',
+  '依次连接 Sivy 蓝牙设备、执行 I²C 参考测试，并只配置 CH1 的 32 mV 阈值。 浏览器出于安全限制要求在选择器中人工点选一次 Sivy 设备，其余步骤自动完成。':
+    'Connect to the Sivy Bluetooth device, run the I²C reference test, and configure only CH1 with a 32 mV threshold. Browser security requires selecting the Sivy device once in the picker; all remaining steps run automatically.',
   '连接目标蓝牙设备': 'Connect target Bluetooth device', '待执行': 'Pending',
   '名称以 Sivy 开头；目标地址 C3:09:E1:7D:0D:08': 'Name starts with Sivy; target address C3:09:E1:7D:0D:08',
   '等待上一步': 'Waiting for previous step', 'Sivy I²C 参考测试': 'Sivy I²C Reference Test',
   '仅数值不匹配时给出警告并继续；I²C 通信错误会中止流程。':
     'Value-only mismatches produce a warning and continue; I²C communication errors stop the workflow.',
-  '配置 CH0 并回读校验': 'Configure CH0 and verify readback',
+  '配置 CH1 并回读校验': 'Configure CH1 and verify readback',
   '勾选可写位确认，设置阈值 32 mV，执行掩码写入和四项寄存器回读。':
     'Confirm writable bits, set the threshold to 32 mV, then perform masked writes and readback verification for four registers.',
   '实时波形监视': 'Live Waveform Monitor', 'BLE 待连接': 'BLE disconnected', '等待 RIGOL 实时画面': 'Waiting for the RIGOL live view',
@@ -381,16 +441,46 @@ const LANGUAGE_TEXT_EN = Object.freeze({
   '显示源': 'Display source', 'RIGOL 高帧率实时画面': 'RIGOL high-frame-rate live view',
   'RIGOL 截图兼容模式': 'RIGOL screenshot compatibility mode',
   '示波器 IP': 'Oscilloscope IP', '截图刷新间隔': 'Screenshot interval', '数据桥地址': 'Data bridge URL',
+  '示波器量程与偏移': 'Oscilloscope scale and offset', '读取全部设置': 'Read all settings',
+  '阈值测试记录': 'Threshold test recording', '测试阈值 / 码值': 'Test threshold / code',
+  '测试次数 x': 'Trial number x', '选择保存文件夹': 'Choose save folder',
+  '使用默认 runs 文件夹': 'Use default runs folder', '选择其他保存文件夹': 'Choose another save folder',
+  '暂停并保存当前数据': 'Stop and save current data', '尚未选择保存文件夹': 'No save folder selected',
+  '填写阈值后保存；阈值与次数均无默认值。': 'Enter a threshold to save. Threshold and trial number have no defaults.',
+  '运行中会先暂停；已暂停也可直接保存，无需先连接 BLE 或实时画面。保存已开启模拟通道的完整采集内存数据 CSV、截图和测试信息，保存后保持暂停。数据量大时会分块写入并显示进度，请勿操作示波器或关闭页面。次数留空按同阈值最大编号加一；已有记录不会覆盖。阈值仅用于命名。':
+    'Stops acquisition if running; an already stopped scope can be saved directly without BLE or live video. Saves the full acquired memory of enabled analog channels as CSV, with a screenshot and test metadata. The scope remains stopped. Large records stream to disk with progress; keep this page open and do not operate the scope. Blank trial uses the highest number for the same threshold plus one. Existing records are not overwritten. The threshold is a label only.',
+  'CH1–CH4 的垂直量程与偏移独立；主时基由所有通道共用，无法按通道分别设置。':
+    'CH1–CH4 have independent vertical scales and offsets. The main timebase is shared by all channels and cannot be set separately for each channel.',
+  '通道': 'Channel', '垂直量程（每格）': 'Vertical scale (per division)',
+  '垂直偏移（可正可负）': 'Vertical offset (signed)', '操作': 'Actions',
+  '应用通道': 'Apply channel', '主时基（所有通道，时间/格）': 'Main timebase (all channels, time/div)',
+  '应用主时基': 'Apply timebase',
+  '偏移单位为电压，0 为零偏移，正负方向与仪器面板一致。仅点击应用才会写入，并回读实际值；可设置范围取决于探头倍率和输入阻抗。':
+    'Offset is a voltage; 0 means zero offset and the sign follows the instrument panel. Settings are written only when you click Apply, then read back. Available ranges depend on probe attenuation and input impedance.',
+  'CH2–CH4 已填入固定默认值，尚未写入仪器。点击应用通道才会生效；读取全部设置会显示仪器实际值。':
+    'CH2–CH4 show fixed defaults that have not been sent to the instrument. Click Apply channel to write them; Read all settings displays actual instrument values.',
   '访问密钥': 'Access key', '本机桥可留空': 'Leave empty for the local bridge',
   '本机使用保持 ws://127.0.0.1:8765；公网桥应填写 wss:// 地址和访问密钥。使用前请手动运行 start-scope-bridge.cmd。':
     'Keep ws://127.0.0.1:8765 locally. A public bridge requires a wss:// URL and access key. Run start-scope-bridge.cmd manually before use.',
   'BLE 数据已接入': 'BLE data ready', '原厂高帧率画面': 'Native high-frame-rate view',
   '全屏显示': 'Fullscreen', '退出全屏': 'Exit fullscreen',
+  '放大画面': 'Enlarge view', '恢复大小': 'Restore size',
   '连接数据源': 'Connect data source', '断开数据源': 'Disconnect data source',
   'RIGOL MHO 5054 · 192.168.110.10': 'RIGOL MHO 5054 · 192.168.110.10',
-  '默认直接播放示波器 H.264 实时画面；截图模式仅用于兼容排查。MAC 仅用于核对，连接使用 IP。':
-    'The default view plays the oscilloscope H.264 stream directly. Screenshot mode is only a compatibility fallback. MAC is for identification only; the IP is used to connect.',
+  '默认播放 H.264 实时画面。画面停更时尝试截图回退并恢复视频连接；状态区分画面更新与仅连接打开。MAC 仅用于核对，连接使用 IP。':
+    'Plays H.264 live video by default. If frames stop, attempts screenshot fallback and video recovery. Status distinguishes updating frames from an open connection. MAC is for identification only; the IP is used to connect.',
   '信号发生器 RIGOL DG4102': 'RIGOL DG4102 Signal Generator',
+  '直流电源 SIGLENT SPD3303X': 'SIGLENT SPD3303X DC Power Supply',
+  '展开控制': 'Controls',
+  '设置供给被测设备的电压与最大电流，并控制所选通道的输出。': 'Set voltage and maximum current, and control the selected channel output.',
+  '电源 IP': 'Power supply IP', '请输入仪器 IP': 'Enter instrument IP',
+  '电源通道': 'Power channel', '设定电压（V）': 'Voltage (V)', '最大电流（A）': 'Maximum current (A)',
+  '先读取或输入': 'Read or enter a value', '应用电压与最大电流': 'Apply voltage and current limit',
+  '填写电源 IP，选择通道后设置电压与最大电流。': 'Enter the supply IP, select a channel, and set voltage and maximum current.',
+  '开启当前通道输出': 'Enable selected channel output', '关闭当前通道输出': 'Disable selected channel output',
+  '输出状态尚未读取。': 'Output state has not been read.',
+  '共用现有数据桥。应用参数保持输出开关状态；开启或关闭输出仅操作所选通道，使用仪器中已生效的参数。修改参数后请先应用。请使用独立模式并关闭该通道定时器。':
+    'Shares the existing bridge. Applying setpoints preserves output state. Output controls affect only the selected channel and use the setpoints already stored on the instrument. Apply edited setpoints first. Use independent mode with that channel timer off.',
   '默认 CH1、三角波、1 Vpp、1 kHz。调整后点击一次即可写入并打开输出。':
     'Defaults to CH1, triangle, 1 Vpp, 1 kHz. Click once to apply the settings and enable the output.',
   '信号发生器 IP': 'Signal-generator IP', '输出通道': 'Output channel', '波形': 'Waveform',
@@ -421,10 +511,10 @@ const LANGUAGE_FRAGMENT_EN = Object.freeze([
   ['I²C 通信错误，流程已停止', 'I²C communication errors found; workflow stopped'],
   ['参考表不一致，流程已停止', 'Reference table mismatch; workflow stopped'],
   ['测试结果不完整，流程已停止', 'Incomplete test results; workflow stopped'],
-  ['正在配置 CH0', 'Configuring CH0'],
+  ['正在配置 CH1', 'Configuring CH1'],
   ['阈值 32 mV，准备掩码写入', 'Threshold is 32 mV; preparing masked writes'],
-  ['CH0 已写入并回读校验通过', 'CH0 writes and readback verification passed'],
-  ['CH0 回读校验失败，流程已停止', 'CH0 readback verification failed; workflow stopped'],
+  ['CH1 已写入并回读校验通过', 'CH1 writes and readback verification passed'],
+  ['CH1 回读校验失败，流程已停止', 'CH1 readback verification failed; workflow stopped'],
   ['后续步骤已锁定', 'Remaining steps are blocked'],
   ['已完成全部自动步骤，可以查看下方波形', 'All automated steps completed; review the waveform below'],
   ['连接数据源失败', 'Unable to connect data source'],
@@ -439,7 +529,7 @@ const LANGUAGE_FRAGMENT_EN = Object.freeze([
   ['数据源地址必须使用 ws:// 或 wss://', 'The data-source URL must use ws:// or wss://'],
   ['固定 MAC 地址无法由网页直接校验', 'The web page cannot directly verify the fixed MAC address'],
   ['设备名称', 'Device name'], ['设备标识', 'Device ID'], ['匹配', 'match'], ['不匹配', 'mismatch'],
-  ['I²C 错误', 'I²C errors'], ['自动流程', 'Automated workflow'], ['配置 CH0', 'Configure CH0'],
+  ['I²C 错误', 'I²C errors'], ['自动流程', 'Automated workflow'], ['配置 CH1', 'Configure CH1'],
   ['正在读取频率相关寄存器并反解位域', 'Reading frequency-related registers and decoding bitfields'],
   ['正在按安全顺序写入时钟与频率位域', 'Writing clock and frequency bitfields in source-safe order'],
   ['全部频率相关寄存器均已写入并回读校验通过。', 'All frequency-related registers passed write and readback verification.'],
@@ -560,6 +650,9 @@ function englishText(value) {
 
 function textNodeCanBeLocalized(node) {
   const tagName = node.parentElement?.tagName;
+  // These fields render their own bilingual status; paths and labels are data
+  // and must retain Chinese characters even when the UI language is English.
+  if (node.parentElement?.closest('#scopeCaptureFolder, #scopeCaptureStatus, #scopeAcquisitionStatus, #instrumentsOffStatus, #scopeConnectionStatus')) return false;
   return tagName !== 'SCRIPT' && tagName !== 'STYLE' && tagName !== 'PRE';
 }
 
@@ -580,6 +673,10 @@ function localizeDocumentText() {
 
 function localizeAttributes() {
   document.documentElement.lang = activeLanguage === 'en' ? 'en' : 'zh-CN';
+  localizeScopeSettingsAttributes();
+  localizeSupplyControls();
+  localizeScopeCapture();
+  localizeInstrumentsOff();
   document.title = activeLanguage === 'en' ? 'Sivy ASC Register Console' : 'Sivy ASC 寄存器控制台';
   document.querySelector('.brand-logo').alt = activeLanguage === 'en' ? 'Sivy logo' : 'Sivy 标志';
   $('refreshBtn').title = activeLanguage === 'en' ? 'Refresh status' : '刷新状态';
@@ -618,6 +715,8 @@ function applyLanguage(language, persist = true) {
   localizeAttributes();
   localizeDocumentText();
   localizeOtaPanel();
+  updateScopeExpandButton();
+  if (state.scope.socket?.readyState === WebSocket.OPEN) updateScopeStreamHealth();
   if (persist) {
     try {
       localStorage.setItem(LANGUAGE_STORAGE_KEY, activeLanguage);
@@ -678,9 +777,11 @@ function setConnected(connected) {
     'scopeConnectBtn',
     'scopeClearBtn',
     'scopeFullscreenBtn',
+    'scopeExpandBtn',
     'generatorApplyBtn',
     'generatorReadBtn',
     'generatorOutputOffBtn',
+    'instrumentsOffBtn',
   ]);
   for (const button of document.querySelectorAll('button')) {
     if (button.id === 'autoRunBtn') continue;
@@ -691,6 +792,8 @@ function setConnected(connected) {
   $('connectBtn').disabled = connected || !state.bluetoothReady;
   syncAutomationControls();
   syncScopeControls();
+  syncSupplyControls();
+  syncInstrumentsOffControls();
 }
 
 function setRuntimeItem(id, value, level = 'ok') {
@@ -1304,14 +1407,15 @@ function resetAutomationUi() {
   $('autoProgress').value = 0;
   setAutoStep('connect', 'pending', '待执行', `名称以 Sivy 开头；目标地址 ${AUTOMATION_TARGET_ADDRESS}`);
   setAutoStep('iic', 'pending', '等待上一步', '仅数值不匹配时给出警告并继续；I²C 通信错误会中止流程。');
-  setAutoStep('ch0', 'pending', '等待上一步', '勾选可写位确认，设置阈值 32 mV，执行掩码写入和四项寄存器回读。');
-  setAutoOverall('idle', '待执行。蓝牙连接、测试结果和 CH0 回读会依次显示在这里。');
+  setAutoStep('ch1', 'pending', '等待上一步', '勾选可写位确认，设置阈值 32 mV，执行掩码写入和四项寄存器回读。');
+  setAutoOverall('idle', '待执行。蓝牙连接、测试结果和 CH1 回读会依次显示在这里。');
 }
 
 function syncAutomationControls() {
   const button = $('autoRunBtn');
   if (!button) return;
-  button.disabled = !state.bluetoothReady || state.autoTest.running;
+  button.disabled = !state.bluetoothReady || state.autoTest.running || state.instrumentsOffBusy;
+  syncInstrumentsOffControls();
   button.textContent = state.autoTest.running
     ? '自动执行中…'
     : state.device?.gatt?.connected
@@ -1320,7 +1424,7 @@ function syncAutomationControls() {
 }
 
 function blockAutoStepsAfter(step) {
-  const order = ['connect', 'iic', 'ch0'];
+  const order = ['connect', 'iic', 'ch1'];
   const start = order.indexOf(step);
   for (let i = start + 1; i < order.length; i += 1) {
     setAutoStep(order[i], 'pending', '已锁定', '前序步骤未完成，本步骤未执行。');
@@ -1340,7 +1444,7 @@ async function runAutomatedWorkflow() {
   resetAutomationUi();
   syncAutomationControls();
   setAutoOverall('running', '自动测试正在执行：连接设备并校验目标名称。');
-  log('自动测试已开始：Sivy 蓝牙连接 → I²C 参考测试 → CH0 32 mV 配置。');
+  log('自动测试已开始：Sivy 蓝牙连接 → I²C 参考测试 → CH1 32 mV 配置。');
   let iicHadValueDifferences = false;
 
   try {
@@ -1379,7 +1483,7 @@ async function runAutomatedWorkflow() {
       throw new Error(`测试结果不完整：收到 ${sivyResult.totalCount}/${SIVY_REGISTER_EXPECTED.size} 项`);
     }
     if (sivyResult.ioErrorCount > 0 || sivyResult.status === SIVY_TEST.IO_ERROR) {
-      throw new Error(`I²C 通信错误 ${sivyResult.ioErrorCount} 项，不能进入 CH0 配置`);
+      throw new Error(`I²C 通信错误 ${sivyResult.ioErrorCount} 项，不能进入 CH1 配置`);
     }
     if (sivyResult.referenceOutOfSync) {
       throw new Error('固件参考表与网页参考表不一致，不能把该差异视为单纯的测试数值差异');
@@ -1392,34 +1496,35 @@ async function runAutomatedWorkflow() {
         'iic',
         'warn',
         '数值差异，已继续',
-        `匹配 ${sivyResult.matchCount} 项，数值不匹配 ${sivyResult.mismatchCount} 项，I²C 错误 0 项；按规则继续 CH0。`,
+        `匹配 ${sivyResult.matchCount} 项，数值不匹配 ${sivyResult.mismatchCount} 项，I²C 错误 0 项；按规则继续 CH1。`,
       );
-      setAutoOverall('warn', 'I²C 参考测试只有数值差异，已按设定继续。正在配置 CH0 32 mV。');
+      setAutoOverall('warn', 'I²C 参考测试只有数值差异，已按设定继续。正在配置 CH1 32 mV。');
     } else {
       setAutoStep('iic', 'pass', '通过', `29 项寄存器全部匹配，I²C 错误 0 项。`);
-      setAutoOverall('running', 'I²C 参考测试通过。正在配置 CH0 32 mV。');
+      setAutoOverall('running', 'I²C 参考测试通过。正在配置 CH1 32 mV。');
     }
 
-    state.autoTest.currentStep = 'ch0';
-    $('ch0VthMv').value = '32';
-    $('ch0WriteConfirm').checked = true;
-    $('ch0PowerOn').checked = true;
-    renderChannelRegisterPlan(0);
-    setAutoStep('ch0', 'running', '写入中', '阈值 32 mV，确认位已勾选；正在写入 CH0 四项寄存器并回读。');
-    const channelResult = await writeChannelRegisters(0);
+    state.autoTest.currentStep = 'ch1';
+    $('ch1PgaGain').value = '3'; // PGA 1x, even after readback changed the selection.
+    $('ch1VthMv').value = '32';
+    $('ch1WriteConfirm').checked = true;
+    $('ch1PowerOn').checked = true;
+    renderChannelRegisterPlan(1);
+    setAutoStep('ch1', 'running', '写入中', '阈值 32 mV，确认位已勾选；正在写入 CH1 四项寄存器并回读。');
+    const channelResult = await writeChannelRegisters(1);
     if (!channelResult?.submitted || channelResult.ioErrors > 0 || channelResult.mismatches > 0) {
       const ioErrors = channelResult?.ioErrors ?? 0;
       const mismatches = channelResult?.mismatches ?? 0;
-      throw new Error(`CH0 写入或回读校验失败：I/O 错误 ${ioErrors} 项，位域不匹配 ${mismatches} 项`);
+      throw new Error(`CH1 写入或回读校验失败：I/O 错误 ${ioErrors} 项，位域不匹配 ${mismatches} 项`);
     }
 
     $('autoProgress').value = 3;
-    setAutoStep('ch0', 'pass', '通过', 'CH0_CTRL、FEAT、WORKWIN、WAITWIN 已写入，可写位回读全部通过。');
+    setAutoStep('ch1', 'pass', '通过', 'CH1_CTRL、FEAT、WORKWIN、WAITWIN 已写入，可写位回读全部通过。');
     setAutoOverall(
       iicHadValueDifferences ? 'warn' : 'pass',
-      `${iicHadValueDifferences ? '自动测试已完成，但 I²C 存在数值差异。' : '自动测试已完成：'}Sivy 已连接，CH0 阈值 32 mV 写入并回读通过。可以查看下方实时波形。`,
+      `${iicHadValueDifferences ? '自动测试已完成，但 I²C 存在数值差异。' : '自动测试已完成：'}Sivy 已连接，CH1 阈值 32 mV 写入并回读通过。可以查看下方实时波形。`,
     );
-    log(`自动测试已完成${iicHadValueDifferences ? '（I²C 有数值差异）' : ''}：Sivy 已连接，CH0 32 mV 写入并回读通过。`);
+    log(`自动测试已完成${iicHadValueDifferences ? '（I²C 有数值差异）' : ''}：Sivy 已连接，CH1 32 mV 写入并回读通过。`);
   } catch (error) {
     const step = state.autoTest.currentStep || 'connect';
     const friendly = webBluetoothHint(error);
@@ -1436,7 +1541,7 @@ async function runAutomatedWorkflow() {
 
 function setScopeStatus(text, level = 'pending') {
   const status = $('scopeConnectionStatus');
-  status.textContent = text;
+  status.textContent = activeLanguage === 'en' ? englishText(text) : text;
   status.classList.remove('pending', 'running', 'pass', 'warn', 'fail', 'blocked');
   status.classList.add(level);
 }
@@ -1451,7 +1556,636 @@ function normalizedScopeIp() {
   return parts.map((part) => String(Number(part))).join('.');
 }
 
+function scopeSettingsText(zh, en) {
+  return activeLanguage === 'en' ? en : zh;
+}
+
+function initializeScopeSettings() {
+  $('scopeAcquisitionPoints').addEventListener('change', saveScopeSettings);
+  $('scopeRunStopBtn').addEventListener('click', () => { void updateScopeAcquisition('run-stop'); });
+  $('scopeSingleBtn').addEventListener('click', () => { void updateScopeAcquisition('single'); });
+  $('scopeAcquisitionReadBtn').addEventListener('click', () => { void updateScopeAcquisition('acquisition-read'); });
+  const tbody = $('scopeChannelSettings');
+  for (let channel = 1; channel <= 4; channel += 1) {
+    const row = document.createElement('tr');
+    row.innerHTML = `
+      <th scope="row">CH${channel}</th>
+      <td><div class="scope-setting-value">
+        <input id="scopeCh${channel}Scale" type="number" min="0" step="any" inputmode="decimal" data-scope-channel="${channel}" data-scope-kind="scale" placeholder="先读取">
+        <select id="scopeCh${channel}ScaleUnit" data-scope-channel="${channel}" data-scope-kind="scaleUnit"><option value="0.001" selected>mV/div</option><option value="1">V/div</option></select>
+      </div></td>
+      <td><div class="scope-setting-value">
+        <input id="scopeCh${channel}Offset" type="number" step="any" inputmode="text" data-scope-channel="${channel}" data-scope-kind="offset" placeholder="先读取">
+        <select id="scopeCh${channel}OffsetUnit" data-scope-channel="${channel}" data-scope-kind="offsetUnit"><option value="0.001" selected>mV</option><option value="1">V</option></select>
+      </div></td>
+      <td class="scope-channel-actions"><button id="scopeCh${channel}ApplyBtn" type="button">应用通道</button></td>`;
+    tbody.appendChild(row);
+    const defaults = DEFAULT_SCOPE_CHANNEL_SETTINGS[channel];
+    if (defaults) {
+      $(`scopeCh${channel}Scale`).value = String(defaults.scale);
+      $(`scopeCh${channel}ScaleUnit`).value = defaults.scaleUnit;
+      $(`scopeCh${channel}Offset`).value = String(defaults.offset);
+      $(`scopeCh${channel}OffsetUnit`).value = defaults.offsetUnit;
+    }
+    $(`scopeCh${channel}ApplyBtn`).addEventListener('click', () => run(() => updateScopeSettings('apply', channel)));
+    bindScopeUnitChange(`scopeCh${channel}Scale`, `scopeCh${channel}ScaleUnit`);
+    bindScopeUnitChange(`scopeCh${channel}Offset`, `scopeCh${channel}OffsetUnit`);
+  }
+  bindScopeUnitChange('scopeTimebase', 'scopeTimebaseUnit');
+  $('scopeSettingsReadBtn').addEventListener('click', () => run(() => updateScopeSettings('read')));
+  $('scopeTimebaseApplyBtn').addEventListener('click', () => run(() => updateScopeSettings('timebase')));
+}
+
+function bindScopeUnitChange(valueId, unitId) {
+  const unit = $(unitId);
+  unit.dataset.previousUnit = unit.value;
+  unit.addEventListener('change', () => {
+    const input = $(valueId);
+    if (input.value.trim() && Number.isFinite(input.valueAsNumber)) {
+      const converted = input.valueAsNumber * Number(unit.dataset.previousUnit) / Number(unit.value);
+      if (Number.isFinite(converted)) input.value = String(Number(converted.toPrecision(12)));
+    }
+    unit.dataset.previousUnit = unit.value;
+  });
+}
+
+function localizeScopeSettingsAttributes() {
+  if (state.scope.acquisitionStatus) {
+    const { zh, en, level } = state.scope.acquisitionStatus;
+    setScopeAcquisitionStatus(zh, en, level);
+  } else {
+    setScopeAcquisitionStatus('采集状态尚未读取。', 'Acquisition status has not been read.', 'idle');
+  }
+  for (let channel = 1; channel <= 4; channel += 1) {
+    for (const [suffix, zh, en] of [
+      ['Scale', '垂直量程', 'vertical scale'], ['ScaleUnit', '量程单位', 'scale unit'],
+      ['Offset', '垂直偏移', 'vertical offset'], ['OffsetUnit', '偏移单位', 'offset unit'],
+    ]) {
+      const input = $(`scopeCh${channel}${suffix}`);
+      input.setAttribute('aria-label', `CH${channel} ${scopeSettingsText(zh, en)}`);
+      if (input.tagName === 'INPUT') input.placeholder = scopeSettingsText('先读取', 'Read first');
+    }
+    $(`scopeCh${channel}ApplyBtn`).setAttribute('aria-label', scopeSettingsText(`应用 CH${channel} 设置`, `Apply CH${channel} settings`));
+  }
+  $('scopeTimebase').placeholder = scopeSettingsText('先读取', 'Read first');
+  $('scopeTimebaseUnit').setAttribute('aria-label', scopeSettingsText('时基单位', 'Timebase unit'));
+  if (state.scope.settingsStatus) {
+    const { zh, en, level } = state.scope.settingsStatus;
+    setScopeSettingsStatus(zh, en, level);
+  }
+}
+
+function syncScopeSettingsControls() {
+  const busy = state.scope.settingsBusy || state.scope.captureBusy || state.instrumentsOffBusy;
+  for (const control of $('scopeSettings').querySelectorAll('button, input, select')) control.disabled = busy;
+  $('scopeSettings').setAttribute('aria-busy', String(busy));
+  for (const control of $('scopeAcquisition').querySelectorAll('button, input, select')) control.disabled = busy;
+  $('scopeAcquisition').setAttribute('aria-busy', String(busy));
+  for (const control of document.querySelectorAll('.generator-panel input, .generator-panel select, .generator-panel button')) {
+    control.disabled = state.scope.captureBusy || state.instrumentsOffBusy;
+  }
+  const socketReady = state.scope.connectionWanted;
+  for (const id of ['scopeInstrumentIp', 'scopeStreamUrl', 'scopeAccessKey']) $(id).disabled = busy || Boolean(socketReady);
+  $('scopeConnectBtn').disabled = busy || !['video', 'websocket'].includes(state.scope.source);
+  syncScopeCaptureControls();
+  syncInstrumentsOffControls();
+}
+
+function setScopeSettingsStatus(zh, en, level) {
+  state.scope.settingsStatus = { zh, en, level };
+  const status = $('scopeSettingsStatus');
+  status.textContent = scopeSettingsText(zh, en);
+  status.className = `scope-settings-status ${level}`;
+}
+
+function setScopeAcquisitionStatus(zh, en, level = 'idle') {
+  state.scope.acquisitionStatus = { zh, en, level };
+  const status = $('scopeAcquisitionStatus');
+  status.textContent = scopeSettingsText(zh, en);
+  status.className = `scope-settings-status ${level}`;
+}
+
+async function updateScopeAcquisition(action) {
+  if (state.scope.settingsBusy || state.scope.captureBusy || state.instrumentsOffBusy) return;
+  try {
+    const command = { type: action, ip: normalizedScopeIp(), port: DEFAULT_SCOPE_PORT };
+    if (['run-stop', 'single'].includes(action)) {
+      const points = $('scopeAcquisitionPoints').value;
+      if (points !== 'preserve') {
+        if (!['10000', '100000', '1000000'].includes(points)) throw new Error('Invalid acquisition point count');
+        command.memoryDepth = Number(points);
+      }
+    }
+    saveScopeSettings();
+    state.scope.settingsBusy = true;
+    syncScopeSettingsControls();
+    setScopeAcquisitionStatus('正在操作并回读采集状态…', 'Controlling acquisition and reading back status…', 'running');
+    const response = await sendScopeSettingsCommand(command);
+    const acquisition = response.acquisition;
+    const status = acquisition?.triggerStatus;
+    if (!['TD', 'WAIT', 'RUN', 'AUTO', 'STOP'].includes(status)
+        || response.action !== action || (action === 'single' && acquisition.command !== ':SINGle')
+        || (action === 'run-stop' && ![':RUN', ':STOP'].includes(acquisition.command))) {
+      throw new Error(scopeSettingsText('采集状态回读无效，请更新并重启数据桥。', 'Invalid acquisition readback. Update and restart the bridge.'));
+    }
+    const started = [':RUN', ':SINGle'].includes(acquisition.command);
+    if (started && command.memoryDepth !== undefined && acquisition.memoryDepth !== command.memoryDepth) {
+      throw new Error(scopeSettingsText('新采集点数未回读确认，请更新并重启数据桥。', 'New acquisition point count was not verified. Update and restart the bridge.'));
+    }
+    const labels = { STOP: ['已暂停', 'Stopped'], WAIT: ['等待触发', 'Waiting for trigger'],
+      RUN: ['正在采集', 'Acquiring'], AUTO: ['自动采集', 'Auto acquiring'], TD: ['已触发', 'Triggered'] };
+    const single = action === 'single';
+    setScopeAcquisitionStatus(
+      `${single ? 'Single 单次触发已设置；' : ''}当前回读：${labels[status][0]}（${status}）。${started && acquisition.memoryDepth ? `新采集每通道 ${acquisition.memoryDepth} 点，已回读确认。` : ''}${single && status !== 'STOP' ? '等待满足触发条件后自动停止，可点击读取采集状态刷新。' : '状态为本次回读结果，可点击读取采集状态刷新。'}`,
+      `${single ? 'Single trigger armed; ' : ''}readback: ${labels[status][1]} (${status}). ${started && acquisition.memoryDepth ? `Verified ${acquisition.memoryDepth} points per channel for the new acquisition. ` : ''}${single && status !== 'STOP' ? 'Stops after the trigger condition is met. Read status to refresh.' : 'This is a status sample. Read status to refresh.'}`, 'pass',
+    );
+    log(`Scope acquisition ${action}: ${status}`);
+  } catch (error) {
+    setScopeAcquisitionStatus(
+      `示波器采集控制失败：${error.message}。指令可能已生效，请读取采集状态确认，避免重复切换。`,
+      `Scope acquisition control failed: ${error.message}. The command may have taken effect. Read status before retrying.`, 'fail',
+    );
+  } finally {
+    state.scope.settingsBusy = false;
+    syncScopeSettingsControls();
+  }
+}
+
+function scopeSettingValue(valueId, unitId, label, positive) {
+  const input = $(valueId);
+  const value = input.value.trim() ? input.valueAsNumber * Number($(unitId).value) : NaN;
+  if (!Number.isFinite(value) || (positive && value <= 0)) {
+    input.focus();
+    throw new Error(scopeSettingsText(
+      `${label}：请输入${positive ? '大于零的' : '有效的'}有限数值`,
+      `${label}: enter a finite ${positive ? 'positive ' : ''}number`,
+    ));
+  }
+  return value;
+}
+
+function setScopeSettingValue(valueId, unitId, value) {
+  const unit = $(unitId);
+  const options = Array.from(unit.options);
+  const magnitude = Math.abs(value);
+  const selected = magnitude > 0
+    ? options.filter((option) => Number(option.value) <= magnitude).at(-1) || options[0]
+    : options.find((option) => option.defaultSelected) || options[0];
+  unit.value = selected.value;
+  unit.dataset.previousUnit = unit.value;
+  $(valueId).value = String(Number((value / Number(unit.value)).toPrecision(12)));
+}
+
+function applyScopeSettingsReadback(settings) {
+  if (!settings || !Number.isFinite(settings.timebaseSeconds) || settings.timebaseSeconds <= 0
+      || !Array.isArray(settings.channels)) {
+    throw new Error(scopeSettingsText('示波器回读数据无效', 'Invalid oscilloscope readback'));
+  }
+  for (const entry of settings.channels) {
+    if (!Number.isInteger(entry.channel) || entry.channel < 1 || entry.channel > 4
+        || !Number.isFinite(entry.scaleVolts) || entry.scaleVolts <= 0 || !Number.isFinite(entry.offsetVolts)) {
+      throw new Error(scopeSettingsText('示波器通道回读数据无效', 'Invalid oscilloscope channel readback'));
+    }
+  }
+  for (const entry of settings.channels) {
+    setScopeSettingValue(`scopeCh${entry.channel}Scale`, `scopeCh${entry.channel}ScaleUnit`, entry.scaleVolts);
+    setScopeSettingValue(`scopeCh${entry.channel}Offset`, `scopeCh${entry.channel}OffsetUnit`, entry.offsetVolts);
+  }
+  setScopeSettingValue('scopeTimebase', 'scopeTimebaseUnit', settings.timebaseSeconds);
+}
+
+async function sendScopeSettingsCommand(command, onCapture) {
+  // A read-only fallback screenshot must finish before a save or setting write.
+  if (command.type !== 'screen-read' && state.scope.previewRequest) await state.scope.previewRequest;
+  let url;
+  try { url = new URL($('scopeStreamUrl').value.trim()); } catch (_) {
+    return Promise.reject(new Error(scopeSettingsText('数据桥地址无效', 'Invalid bridge URL')));
+  }
+  if (!['ws:', 'wss:'].includes(url.protocol)) {
+    return Promise.reject(new Error(scopeSettingsText('数据桥地址必须使用 ws:// 或 wss://', 'Bridge URL must use ws:// or wss://')));
+  }
+  url.pathname = '/scope-control';
+  url.search = '';
+  url.hash = '';
+  const accessKey = $('scopeAccessKey').value;
+  if (accessKey) url.searchParams.set('key', accessKey);
+  const socket = new WebSocket(url.href);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer;
+    let sequence = 0;
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.close();
+      callback(value);
+    };
+    const armTimeout = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => finish(reject, new Error(command.type === 'capture-save' ? scopeSettingsText(
+        '完整数据传输超时，记录未完成；示波器可能已暂停，请检查连接及数据桥版本。',
+        'Full-memory transfer timed out. The record is incomplete and the scope may be stopped. Check the connection and bridge version.',
+      ) : scopeSettingsText(
+      '示波器设置操作超时；写入可能已生效，请读取全部设置确认，并检查 IP、网络和桥程序版本',
+      'Scope settings timed out; a write may have taken effect. Read all settings to confirm and check the IP, network, and bridge version.',
+      ))), command.type === 'capture-save' ? 120000 : 20000);
+    };
+    armTimeout();
+    socket.addEventListener('open', () => socket.send(JSON.stringify(command)));
+    socket.addEventListener('message', async (event) => {
+      if (settled) return;
+      try {
+        const message = JSON.parse(String(event.data));
+        if (message.type !== 'scope-control') return;
+        if (message.state === 'capture-progress') {
+          if (command.type !== 'capture-save' || command.protocol !== 3 || !onCapture) throw new Error('Invalid local capture progress');
+          armTimeout();
+          await onCapture(message);
+          return;
+        }
+        if (['capture-start', 'capture-channel', 'capture-chunk'].includes(message.state)) {
+          if (command.type !== 'capture-save' || !onCapture || message.sequence !== sequence + 1) {
+            throw new Error('Invalid full-memory capture stream; update and restart the bridge.');
+          }
+          armTimeout();
+          await onCapture(message);
+          if (settled) return;
+          sequence = message.sequence;
+          socket.send(JSON.stringify({ type: 'capture-ack', sequence }));
+          armTimeout();
+          return;
+        }
+        if (message.state === 'ok' || message.state === 'warning') finish(resolve, message);
+        else {
+          const error = new Error(message.message || scopeSettingsText('示波器操作失败', 'Scope operation failed'));
+          error.savedPath = message.savedPath;
+          finish(reject, error);
+        }
+      } catch (error) { finish(reject, error); }
+    });
+    socket.addEventListener('error', () => finish(reject, new Error(scopeSettingsText(
+      '无法连接示波器控制桥，请检查桥程序、地址和访问密钥，并确认桥程序已更新',
+      'Cannot connect to the scope control bridge. Check the bridge, URL, access key, and bridge version.',
+    ))));
+    socket.addEventListener('close', () => finish(reject, new Error(scopeSettingsText(
+      '示波器控制连接已关闭；请确认桥程序已更新并重启',
+      'Scope control connection closed. Ensure the bridge has been updated and restarted.',
+    ))));
+  });
+}
+
+async function updateScopeSettings(action, channel) {
+  if (state.scope.settingsBusy || state.scope.captureBusy || state.instrumentsOffBusy) return;
+  const writes = action !== 'read';
+  try {
+    const command = { type: action, ip: normalizedScopeIp(), port: DEFAULT_SCOPE_PORT };
+    if (action === 'apply') {
+      command.channel = channel;
+      command.scaleVolts = scopeSettingValue(`scopeCh${channel}Scale`, `scopeCh${channel}ScaleUnit`, `CH${channel} V/div`, true);
+      command.offsetVolts = scopeSettingValue(`scopeCh${channel}Offset`, `scopeCh${channel}OffsetUnit`, `CH${channel} offset`, false);
+    } else if (action === 'timebase') {
+      command.timebaseSeconds = scopeSettingValue('scopeTimebase', 'scopeTimebaseUnit', 'Time/div', true);
+    }
+    saveScopeSettings();
+    state.scope.settingsBusy = true;
+    syncScopeSettingsControls();
+    setScopeSettingsStatus('正在连接示波器并回读设置…', 'Connecting to the scope and reading back settings…', 'running');
+    const response = await sendScopeSettingsCommand(command);
+    const channels = response.settings?.channels;
+    if (!Array.isArray(channels)
+        || (action === 'read' && (channels.length !== 4 || [1, 2, 3, 4].some((number) => !channels.some((entry) => entry.channel === number))))
+        || (action === 'apply' && (channels.length !== 1 || channels[0].channel !== channel))) {
+      throw new Error(scopeSettingsText('示波器通道回读不完整', 'Incomplete oscilloscope channel readback'));
+    }
+    applyScopeSettingsReadback(response.settings);
+    const warning = response.state === 'warning';
+    let zh;
+    let en;
+    if (warning) {
+      zh = '仪器实际值与请求不同，界面已更新为回读值。请检查探头倍率、输入阻抗和可用档位。';
+      en = 'The actual settings differ from the request. Fields now show readback values. Check probe attenuation, input impedance, and supported settings.';
+      if (Array.isArray(response.mismatches)) {
+        const details = ` ${response.mismatches.join('; ')}`;
+        zh += details;
+        en += details;
+      }
+    } else if (action === 'read') {
+      zh = '已读取 CH1–CH4 的量程、偏移和共享主时基。';
+      en = 'Read scales and offsets for CH1–CH4 and the shared main timebase.';
+    } else if (action === 'apply') {
+      const entry = response.settings.channels[0];
+      zh = `CH${channel} 已应用并回读：${entry.scaleVolts} V/div · 偏移 ${entry.offsetVolts} V`;
+      en = `CH${channel} applied and read back: ${entry.scaleVolts} V/div · ${entry.offsetVolts} V offset`;
+    } else {
+      zh = `共享主时基已应用并回读：${response.settings.timebaseSeconds} s/div`;
+      en = `Shared main timebase applied and read back: ${response.settings.timebaseSeconds} s/div`;
+    }
+    setScopeSettingsStatus(zh, en, warning ? 'warn' : 'pass');
+    log(scopeSettingsText('示波器设置：', 'Scope settings: ') + scopeSettingsText(zh, en));
+  } catch (error) {
+    const zh = '示波器设置失败：' + error.message
+      + (writes ? ' 若已发送，请读取全部设置确认仪器实际状态。' : '');
+    const en = 'Scope settings failed: ' + error.message
+      + (writes ? ' If sent, read all settings to confirm the actual instrument state.' : '');
+    setScopeSettingsStatus(zh, en, 'fail');
+    log(scopeSettingsText(zh, en));
+  } finally {
+    state.scope.settingsBusy = false;
+    syncScopeSettingsControls();
+  }
+}
+
+function localizeScopeCapture() {
+  $('scopeCaptureThreshold').placeholder = scopeSettingsText('必填，例如 32mV 或 0x04', 'Required, e.g. 32mV or 0x04');
+  $('scopeCaptureTrial').placeholder = scopeSettingsText('留空自动编号', 'Blank = automatic');
+  if (state.scope.captureDirectory) {
+    $('scopeCaptureFolder').textContent = scopeSettingsText('保存文件夹：', 'Save folder: ') + state.scope.captureDirectory.name;
+  } else {
+    $('scopeCaptureFolder').textContent = scopeSettingsText('默认保存文件夹（数据桥所在电脑）：', 'Default save folder (bridge PC): ') + DEFAULT_SCOPE_CAPTURE_FOLDER;
+  }
+  if (state.scope.captureStatus) {
+    const { zh, en, level } = state.scope.captureStatus;
+    $('scopeCaptureStatus').textContent = scopeSettingsText(zh, en);
+    $('scopeCaptureStatus').className = `scope-settings-status ${level}`;
+  }
+}
+
+function setScopeCaptureStatus(zh, en, level = 'idle') {
+  state.scope.captureStatus = { zh, en, level };
+  localizeScopeCapture();
+}
+
+function syncScopeCaptureControls() {
+  const busy = state.scope.captureBusy || state.scope.settingsBusy || state.instrumentsOffBusy;
+  for (const control of $('scopeCapture').querySelectorAll('button, input')) control.disabled = busy;
+  $('scopeCapture').setAttribute('aria-busy', String(state.scope.captureBusy));
+}
+
+async function chooseScopeCaptureDirectory() {
+  if (!window.showDirectoryPicker) throw new Error(scopeSettingsText(
+    '请在桌面 Chrome / Edge 的 HTTPS 或 localhost 页面中使用文件夹保存。',
+    'Folder saving requires desktop Chrome / Edge on HTTPS or localhost.',
+  ));
+  const directory = await window.showDirectoryPicker({ id: 'sivy-threshold-tests', mode: 'readwrite' });
+  state.scope.captureDirectory = directory;
+  localizeScopeCapture();
+  return directory;
+}
+
+function scopeCaptureNaming() {
+  const threshold = $('scopeCaptureThreshold').value.trim();
+  if (!threshold || threshold.length > 80 || /[<>:"/\\|?*\x00-\x1f]/u.test(threshold) || /[. ]$/.test(threshold) || /^\.+$/.test(threshold)) {
+    throw new Error(scopeSettingsText(
+      '请填写阈值 / 码值，且不要包含文件名非法字符。',
+      'Enter a threshold / code without invalid filename characters.',
+    ));
+  }
+  const text = $('scopeCaptureTrial').value.trim();
+  if (text && (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text)) || Number(text) < 1 || Number(text) > 999999)) {
+    throw new Error(scopeSettingsText('测试次数须为 1–999999 的整数，或留空自动编号。', 'Trial number must be an integer from 1 to 999999, or blank for automatic numbering.'));
+  }
+  return { threshold, trial: text ? Number(text) : null };
+}
+
+async function nextScopeCaptureName(directory, threshold, requestedTrial) {
+  const prefix = `${threshold}_`.toLocaleLowerCase();
+  let maximum = 0;
+  const names = new Set();
+  for await (const [name] of directory.entries()) {
+    const normalized = name.toLocaleLowerCase();
+    names.add(normalized);
+    if (!normalized.startsWith(prefix)) continue;
+    const match = normalized.slice(prefix.length).match(/^(\d+)(?:$|[_.])/);
+    if (match && Number.isSafeInteger(Number(match[1]))) maximum = Math.max(maximum, Number(match[1]));
+  }
+  const trial = requestedTrial ?? maximum + 1;
+  if (trial > 999999) throw new Error(scopeSettingsText('当前阈值的测试编号已超出范围。', 'Trial numbers for this threshold are exhausted.'));
+  const baseName = `${threshold}_${trial}`;
+  const lower = baseName.toLocaleLowerCase();
+  if ([...names].some((name) => name === lower || name.startsWith(`${lower}.`) || name.startsWith(`${lower}_`))) {
+    throw new Error(scopeSettingsText('该阈值与次数的记录已存在，请换一个次数或留空自动编号。', 'A record already exists for this threshold and trial. Use another trial number or leave it blank.'));
+  }
+  return { baseName, trial };
+}
+
+function validateScopeCapture(capture) {
+  if (!capture || capture.mode !== 'raw' || typeof capture.screenshotJpeg !== 'string'
+      || !Number.isFinite(capture.capturedAt) || !Number.isFinite(capture.timebaseSeconds) || capture.timebaseSeconds <= 0
+      || !Number.isInteger(capture.memoryDepth) || capture.memoryDepth < 1 || capture.memoryDepth > 500000000
+      || !Number.isFinite(capture.sampleRate) || capture.sampleRate <= 0
+      || !Array.isArray(capture.enabledChannels) || capture.enabledChannels.length < 1 || capture.enabledChannels.length > 4
+      || new Set(capture.enabledChannels).size !== capture.enabledChannels.length
+      || !capture.enabledChannels.every((channel) => Number.isInteger(channel) && channel >= 1 && channel <= 4)) {
+    throw new Error(scopeSettingsText('完整采集数据无效，请更新并重启数据桥。', 'Invalid full-memory capture. Update and restart the bridge.'));
+  }
+  const image = Uint8Array.from(atob(capture.screenshotJpeg), (character) => character.charCodeAt(0));
+  if (image[0] !== 0xff || image[1] !== 0xd8 || image[2] !== 0xff) throw new Error('Invalid capture JPEG');
+  return image;
+}
+
+async function writeScopeCaptureFile(directory, name, contents) {
+  try {
+    await directory.getFileHandle(name);
+    throw new Error(`File already exists: ${name}`);
+  } catch (error) {
+    if (error.name !== 'NotFoundError') throw error;
+  }
+  const handle = await directory.getFileHandle(name, { create: true });
+  const writer = await handle.createWritable();
+  try { await writer.write(contents); await writer.close(); } catch (error) {
+    try { await writer.abort(); } catch (_) { /* The write may already be closed. */ }
+    throw error;
+  }
+}
+
+async function saveStoppedScopeCapture() {
+  if (state.scope.captureBusy || state.scope.settingsBusy || state.instrumentsOffBusy) return;
+  let reserved = null;
+  let activeWriter = null;
+  try {
+    const naming = scopeCaptureNaming();
+    const ip = normalizedScopeIp();
+    const generator = { ip: $('generatorIp').value.trim(), port: DEFAULT_GENERATOR_PORT,
+      selectedChannel: Number($('generatorChannel').value) };
+    state.scope.captureBusy = true;
+    syncScopeSettingsControls();
+    // Use the bridge's runs folder by default; custom browser folders are optional.
+    let directory = state.scope.captureDirectory;
+    if (!directory) {
+      let progressHeader = null;
+      const counts = new Map();
+      let savedPath = '';
+      setScopeCaptureStatus('正在暂停并保存到默认 runs 文件夹…', 'Stopping and saving to the default runs folder…', 'running');
+      const response = await sendScopeSettingsCommand({
+        type: 'capture-save', protocol: 3, destination: 'bridge', ip, port: DEFAULT_SCOPE_PORT,
+        threshold: naming.threshold, trial: naming.trial, build: WEB_CONSOLE_BUILD,
+        generator,
+      }, (message) => {
+        savedPath = message.savedPath || savedPath;
+        if (message.event === 'capture-start') progressHeader = message.capture;
+        if (message.event === 'capture-chunk') counts.set(message.channel, message.start - 1 + message.points);
+        const total = progressHeader?.memoryDepth * progressHeader?.enabledChannels?.length;
+        const completed = [...counts.values()].reduce((sum, value) => sum + value, 0);
+        const percent = Number.isFinite(total) && total > 0 ? ` ${Math.min(100, 100 * completed / total).toFixed(1)}%` : '';
+        setScopeCaptureStatus(
+          `正在保存 ${message.baseName || ''}${percent}：${savedPath}。请勿操作示波器或关闭页面。`,
+          `Saving ${message.baseName || ''}${percent}: ${savedPath}. Keep the page open and do not operate the scope.`, 'running',
+        );
+      });
+      const capture = response.capture;
+      if (!capture || capture.mode !== 'raw' || typeof capture.savedPath !== 'string' || !capture.savedPath
+          || !Number.isInteger(capture.memoryDepth) || capture.memoryDepth < 1
+          || !Array.isArray(capture.channels) || capture.channels.length < 1
+          || !capture.channels.every((channel) => channel.points === capture.memoryDepth)) {
+        throw new Error(scopeSettingsText('本地保存未确认完成，请更新并重启数据桥。', 'Local save was not confirmed. Update and restart the bridge.'));
+      }
+      const warning = Array.isArray(capture.warnings) && capture.warnings.length > 0;
+      if (!capture.generator || !['ok', 'error'].includes(capture.generator.status)) {
+        throw new Error(scopeSettingsText('记录缺少信号发生器配置，请更新并重启数据桥。', 'The record lacks generator configuration. Update and restart the bridge.'));
+      }
+      setScopeAcquisitionStatus('保存结束，示波器已暂停（STOP）。', 'Save finished; scope is stopped (STOP).', 'pass');
+      const details = warning ? ` ${capture.warnings.join('; ')}` : '';
+      setScopeCaptureStatus(
+        `已保存到 ${capture.savedPath}：${capture.channels.length} 个通道完整采集数据（每通道 ${capture.memoryDepth} 点）、截图和测试信息。示波器保持暂停。${details}`,
+        `Saved to ${capture.savedPath}: full acquired data for ${capture.channels.length} channels (${capture.memoryDepth} points each), screenshot, and test metadata. Scope remains stopped.${details}`,
+        warning ? 'warn' : 'pass',
+      );
+      log(`Scope capture saved: ${capture.savedPath}`);
+      return;
+    }
+    if (directory.requestPermission && await directory.requestPermission({ mode: 'readwrite' }) !== 'granted') {
+      throw new Error(scopeSettingsText('没有文件夹写入权限。', 'Folder write permission was not granted.'));
+    }
+    const perform = async () => {
+      const { baseName, trial } = await nextScopeCaptureName(directory, naming.threshold, naming.trial);
+      reserved = await directory.getDirectoryHandle(baseName, { create: true });
+      for await (const _ of reserved.entries()) throw new Error(`Capture directory is not empty: ${baseName}`);
+      await writeScopeCaptureFile(reserved, 'INCOMPLETE.txt', 'Capture in progress. A capture is complete only after this marker is removed.\r\n');
+      setScopeCaptureStatus(`正在暂停并保存 ${baseName}…`, `Stopping and saving ${baseName}…`, 'running');
+      const files = [];
+      const screenshotFile = `${baseName}.jpg`;
+      let header = null;
+      let activeChannel = null;
+      const received = new Map();
+      const closeChannel = async () => {
+        if (!activeWriter) return;
+        if (received.get(activeChannel.channel).points !== activeChannel.points) throw new Error('Incomplete channel memory data');
+        await activeWriter.close();
+        activeWriter = null;
+      };
+      const response = await sendScopeSettingsCommand({ type: 'capture-save', protocol: 2, ip, port: DEFAULT_SCOPE_PORT, generator }, async (message) => {
+        if (message.state === 'capture-start') {
+          if (header) throw new Error('Duplicate capture header');
+          const image = validateScopeCapture(message.capture);
+          header = message.capture;
+          await writeScopeCaptureFile(reserved, screenshotFile, image);
+          return;
+        }
+        if (!header) throw new Error('Missing full-memory capture header');
+        if (message.state === 'capture-channel') {
+          await closeChannel();
+          const channel = message.channel;
+          if (!channel || !header.enabledChannels.includes(channel.channel) || received.has(channel.channel)
+              || channel.points !== header.memoryDepth || !Number.isFinite(channel.xIncrement) || channel.xIncrement <= 0
+              || !Number.isFinite(channel.xOrigin) || !Number.isFinite(channel.xReference)
+              || !Array.isArray(channel.preamble) || channel.preamble.length !== 10
+              || !channel.preamble.every(Number.isFinite) || channel.preamble[0] !== 2 || channel.preamble[1] !== 2
+              || channel.preamble[2] !== header.memoryDepth) throw new Error('Invalid full-memory channel metadata');
+          const filename = `${baseName}_CH${channel.channel}.csv`;
+          await writeScopeCaptureFile(reserved, filename, 'time_s,voltage_V\r\n');
+          activeWriter = await (await reserved.getFileHandle(filename)).createWritable({ keepExistingData: true });
+          await activeWriter.seek(new TextEncoder().encode('time_s,voltage_V\r\n').length);
+          activeChannel = channel;
+          received.set(channel.channel, { points: 0, info: channel });
+          files.push(filename);
+          return;
+        }
+        const progress = activeChannel && received.get(activeChannel.channel);
+        if (!activeWriter || message.channel !== activeChannel.channel || message.start !== progress.points + 1
+            || !Number.isInteger(message.points) || message.points < 1 || message.points > 10000
+            || progress.points + message.points > activeChannel.points || typeof message.csv !== 'string'
+            || message.csv.length > 2 * 1024 * 1024 || !message.csv.endsWith('\r\n')
+            || message.csv.split('\n').length - 1 !== message.points) throw new Error('Incomplete or out-of-order memory chunk');
+        await activeWriter.write(message.csv);
+        progress.points += message.points;
+        const completed = [...received.values()].reduce((sum, item) => sum + item.points, 0);
+        const percent = (100 * completed / (header.memoryDepth * header.enabledChannels.length)).toFixed(1);
+        setScopeCaptureStatus(
+          `正在保存 ${baseName}：CH${message.channel} ${progress.points}/${header.memoryDepth} 点，总进度 ${percent}%… 请勿操作示波器或关闭页面。`,
+          `Saving ${baseName}: CH${message.channel} ${progress.points}/${header.memoryDepth} points, ${percent}% total… Keep the page open and do not operate the scope.`,
+          'running',
+        );
+      });
+      const capture = response.capture;
+      if (!header || !capture || capture.mode !== 'raw' || capture.memoryDepth !== header.memoryDepth
+          || !Array.isArray(capture.channels) || capture.channels.length !== header.enabledChannels.length
+          || received.size !== header.enabledChannels.length
+          || new Set(capture.channels.map((channel) => channel.channel)).size !== received.size
+          || !capture.channels.every((channel) => {
+            const entry = received.get(channel.channel);
+            return entry && entry.points === header.memoryDepth && JSON.stringify(entry.info) === JSON.stringify(channel);
+          })) throw new Error(scopeSettingsText('完整内存数据未传输完成，请确认数据桥已更新。', 'Full memory transfer did not complete. Ensure the bridge is updated.'));
+      await closeChannel();
+      if (!capture.generator || !['ok', 'error'].includes(capture.generator.status)) {
+        throw new Error(scopeSettingsText('记录缺少信号发生器配置，请更新并重启数据桥。', 'The record lacks generator configuration. Update and restart the bridge.'));
+      }
+      const metadata = {
+        schemaVersion: 2, complete: true, threshold: naming.threshold, trial, build: WEB_CONSOLE_BUILD,
+        captureTime: new Date(capture.capturedAt * 1000).toISOString(), savedTime: new Date().toISOString(),
+        ...capture,
+        files: [...files, screenshotFile],
+      };
+      delete metadata.screenshotJpeg;
+      await writeScopeCaptureFile(reserved, `${baseName}.json`, JSON.stringify(metadata, null, 2));
+      await reserved.removeEntry('INCOMPLETE.txt');
+      setScopeAcquisitionStatus('保存结束，示波器已暂停（STOP）。', 'Save finished; scope is stopped (STOP).', 'pass');
+      const warning = Array.isArray(capture.warnings) && capture.warnings.length > 0;
+      const details = warning ? ` ${capture.warnings.join('; ')}` : '';
+      setScopeCaptureStatus(
+        `已保存到 ${directory.name}/${baseName}：${capture.channels.length} 个通道完整采集数据（每通道 ${capture.memoryDepth} 点）、截图和测试信息。示波器保持暂停。${details}`,
+        `Saved to ${directory.name}/${baseName}: full acquired data for ${capture.channels.length} channels (${capture.memoryDepth} points each), screenshot, and test metadata. Scope remains stopped.${details}`,
+        warning ? 'warn' : 'pass',
+      );
+      log(`Scope capture saved: ${baseName}`);
+    };
+    if (navigator.locks?.request) await navigator.locks.request('sivy-scope-capture-save', perform);
+    else await perform();
+  } catch (error) {
+    if (error.name === 'AbortError' && !reserved) return;
+    const note = reserved || !state.scope.captureDirectory ? scopeSettingsText(' 示波器可能已暂停；未完成目录已保留，请勿当作成功记录。', ' The scope may be stopped. Any incomplete directory is retained and must not be treated as a successful capture.') : '';
+    const path = error.savedPath ? ` ${error.savedPath}` : '';
+    setScopeCaptureStatus(`保存失败：${error.message}${path}${note} 已暂停的示波器也可以保存；无需连接 BLE 或实时视频。请检查数据桥、示波器 IP 和控制连接。`,
+      `Save failed: ${error.message}${path}${note} Saving an already stopped scope is supported and does not require BLE or live video. Check the bridge, scope IP, and control connection.`, 'fail');
+    log(scopeSettingsText(`示波器保存失败：${error.message}${path}`, `Scope save failed: ${error.message}${path}`));
+  } finally {
+    if (activeWriter) { try { await activeWriter.abort(); } catch (_) { /* Keep the incomplete marker. */ } }
+    state.scope.captureBusy = false;
+    syncScopeSettingsControls();
+  }
+}
+
+function initializeScopeCapture() {
+  // Never restore threshold/code or trial number from storage.
+  $('scopeCaptureThreshold').value = '';
+  $('scopeCaptureTrial').value = '';
+  $('scopeCaptureDefaultBtn').addEventListener('click', () => {
+    if (state.scope.captureBusy) return;
+    state.scope.captureDirectory = null;
+    setScopeCaptureStatus('已切回默认 runs 文件夹。', 'Using the default runs folder.');
+  });
+  $('scopeCaptureFolderBtn').addEventListener('click', () => {
+    if (state.scope.captureBusy) return;
+    void chooseScopeCaptureDirectory().catch((error) => {
+      if (error.name !== 'AbortError') setScopeCaptureStatus(`选择文件夹失败：${error.message}`, `Folder selection failed: ${error.message}`, 'fail');
+    });
+  });
+  $('scopeCaptureSaveBtn').addEventListener('click', () => { void saveStoppedScopeCapture(); });
+}
+
 function restoreScopeSettings() {
+  // Start each page at 10k; stale browser preferences must not restore 1M.
+  $('scopeAcquisitionPoints').value = '10000';
   try {
     const saved = JSON.parse(localStorage.getItem(SCOPE_SETTINGS_STORAGE_KEY) || '{}');
     if (saved.ip) $('scopeInstrumentIp').value = saved.ip;
@@ -1485,8 +2219,7 @@ function saveScopeSettings() {
 
 function syncScopeControls() {
   const external = state.scope.source === 'video' || state.scope.source === 'websocket';
-  const socketReady = state.scope.keepConnected || (state.scope.socket
-    && (state.scope.socket.readyState === WebSocket.OPEN || state.scope.socket.readyState === WebSocket.CONNECTING));
+  const socketReady = state.scope.connectionWanted;
   const videoMode = state.scope.source === 'video';
   const sourceOption = $('scopeSourceOption');
   if (!sourceOption) return;
@@ -1500,6 +2233,7 @@ function syncScopeControls() {
   $('scopeSourceLabel').textContent = external
     ? `数据源：RIGOL MHO 5054 · ${$('scopeInstrumentIp').value.trim() || DEFAULT_SCOPE_IP}`
     : '数据源：ASC BLE ADC';
+  syncScopeSettingsControls();
 
   if (!external) {
     $('scopeConnectBtn').textContent = '连接示波器';
@@ -1510,11 +2244,11 @@ function syncScopeControls() {
   if (socketReady) {
     $('scopeConnectBtn').textContent = '断开示波器';
     if (state.scope.socket?.readyState === WebSocket.OPEN) {
-      setScopeStatus('示波器在线', 'pass');
-    } else if (state.scope.socket?.readyState === WebSocket.CONNECTING) {
-      setScopeStatus('连接中', 'running');
+      updateScopeStreamHealth();
+    } else if (state.scope.reconnectTimer) {
+      setScopeStatus('连接中断 · 自动重连中', 'running');
     } else {
-      setScopeStatus('示波器重连中', 'running');
+      setScopeStatus('连接中', 'running');
     }
   } else {
     $('scopeConnectBtn').textContent = '连接示波器';
@@ -1538,7 +2272,7 @@ function updateScopeBleStatus() {
 
 function setScopeSource(source) {
   if (source !== 'video' && source !== 'websocket') return;
-  if (state.scope.socket || state.scope.keepConnected) disconnectScopeStream();
+  if (state.scope.connectionWanted || state.scope.socket) disconnectScopeStream();
   closeVideoDecoder();
   state.scope.source = source;
   state.scope.frame = null;
@@ -1550,30 +2284,14 @@ function setScopeSource(source) {
   drawScopeMonitor();
 }
 
-function scheduleScopeReconnect() {
-  if (!state.scope.keepConnected || state.scope.socket || state.scope.reconnectTimer) return;
-  const attempt = state.scope.reconnectAttempt + 1;
-  state.scope.reconnectAttempt = attempt;
-  const delayMs = Math.min(10000, 1000 * (2 ** Math.min(attempt - 1, 3)));
-  setScopeStatus('示波器重连中', 'running');
-  log(`示波器连接已中断，将在 ${Math.round(delayMs / 1000)} 秒后自动重连（第 ${attempt} 次）`);
-  state.scope.reconnectTimer = window.setTimeout(() => {
-    state.scope.reconnectTimer = 0;
-    if (!state.scope.keepConnected || state.scope.socket) return;
-    connectScopeStream().catch((error) => {
-      log(`示波器自动重连失败：${error.message}`);
-      scheduleScopeReconnect();
-    });
-  }, delayMs);
-}
-
-function disconnectScopeStream(manual = true) {
-  if (manual) state.scope.keepConnected = false;
-  if (manual) state.scope.reconnectAttempt = 0;
-  if (manual && state.scope.reconnectTimer) {
-    clearTimeout(state.scope.reconnectTimer);
-    state.scope.reconnectTimer = 0;
-  }
+function disconnectScopeStream() {
+  state.scope.connectionSession += 1;
+  state.scope.connectionWanted = false;
+  clearTimeout(state.scope.reconnectTimer);
+  state.scope.reconnectTimer = null;
+  clearInterval(state.scope.heartbeatTimer);
+  state.scope.heartbeatTimer = null;
+  state.scope.reconnectAttempts = 0;
   const socket = state.scope.socket;
   state.scope.socket = null;
   if (socket && socket.readyState < WebSocket.CLOSING) {
@@ -1582,6 +2300,10 @@ function disconnectScopeStream(manual = true) {
   state.scope.frame = null;
   state.scope.screenshot = null;
   state.scope.frameCount = 0;
+  state.scope.previewActive = false;
+  state.scope.lastPreviewAt = null;
+  state.scope.lastFrameAt = null;
+  state.scope.streamError = '';
   closeVideoDecoder();
   $('scopeFrameInfo').textContent = '尚无数据帧';
   setScopeStatus('示波器已断开', 'pending');
@@ -1590,11 +2312,76 @@ function disconnectScopeStream(manual = true) {
   log('外部示波器数据源已断开');
 }
 
-async function connectScopeStream() {
-  if (state.scope.socket) {
-    disconnectScopeStream();
-    return;
+function updateScopeStreamHealth() {
+  const scope = state.scope;
+  const now = performance.now();
+  if (scope.lastFrameAt !== null && now - scope.lastFrameAt < SCOPE_STREAM_IDLE_MS && !scope.streamError) {
+    setScopeStatus(scopeSettingsText(scope.source === 'video' ? '示波器在线 · 视频更新中' : '示波器在线 · 截图更新中',
+      scope.source === 'video' ? 'Scope online · Video updating' : 'Scope online · Screenshots updating'), 'pass');
+  } else if (scope.previewActive && scope.lastPreviewAt !== null && now - scope.lastPreviewAt < SCOPE_STREAM_IDLE_MS) {
+    setScopeStatus(scopeSettingsText('实时截图更新中 · 视频恢复中', 'Live screenshots · Recovering video'), 'warn');
+  } else if (scope.streamError) {
+    setScopeStatus(scopeSettingsText('画面连接异常 · 正在恢复', 'Screen connection error · Recovering'), 'fail');
+  } else if (scope.lastFrameAt === null) {
+    setScopeStatus(scopeSettingsText('画面连接已打开 · 等待首帧', 'Screen connection open · Waiting for first frame'), 'running');
+  } else {
+    setScopeStatus(scopeSettingsText('画面未更新 · 正在恢复', 'Screen not updating · Recovering'), 'warn');
   }
+}
+
+function requestScopePreview(socket) {
+  const scope = state.scope;
+  if (scope.previewRequest || scope.captureBusy || scope.settingsBusy || state.instrumentsOffBusy) return;
+  if (performance.now() - scope.lastPreviewAttemptAt < 2000) return;
+  scope.lastPreviewAttemptAt = performance.now();
+  const session = scope.connectionSession;
+  scope.previewRequest = (async () => {
+    try {
+      const response = await sendScopeSettingsCommand({ type: 'screen-read', ip: normalizedScopeIp(), port: DEFAULT_SCOPE_PORT });
+      if (scope.connectionSession !== session || !scope.connectionWanted ||
+          (scope.lastFrameAt !== null && performance.now() - scope.lastFrameAt < SCOPE_STREAM_IDLE_MS)) return;
+      await receiveScopeScreenshot(response.screenshot, socket, true, session);
+    } catch (error) {
+      if (scope.connectionSession !== session || !scope.connectionWanted ||
+          (scope.lastFrameAt !== null && performance.now() - scope.lastFrameAt < SCOPE_STREAM_IDLE_MS)) return;
+      scope.streamError = error.message;
+      $('scopeFrameInfo').textContent = scopeSettingsText(`画面读取失败：${error.message}。请更新并重启数据桥。`,
+        `Screen read failed: ${error.message}. Update and restart the bridge.`);
+      updateScopeStreamHealth();
+    } finally {
+      scope.previewRequest = null;
+    }
+  })();
+}
+
+function scheduleScopeReconnect(immediate = false) {
+  if (!state.scope.connectionWanted || state.scope.reconnectTimer) return;
+  const delayMs = immediate ? 0 : Math.min(5000, 1000 * 2 ** Math.min(state.scope.reconnectAttempts, 3));
+  state.scope.reconnectAttempts += 1;
+  state.scope.reconnectTimer = setTimeout(() => {
+    state.scope.reconnectTimer = null;
+    if (state.scope.connectionWanted) void connectScopeStream().catch((error) => {
+      log(`示波器重新连接失败：${error.message}`);
+      scheduleScopeReconnect();
+    });
+  }, delayMs);
+  syncScopeControls();
+  setScopeStatus('连接中断 · 自动重连中', 'running');
+}
+
+function reconnectStalledScope(socket, reason) {
+  if (state.scope.socket !== socket || !state.scope.connectionWanted) return;
+  clearInterval(state.scope.heartbeatTimer);
+  state.scope.heartbeatTimer = null;
+  // Start the new connection without waiting for the old close handshake.
+  state.scope.socket = null;
+  closeVideoDecoder();
+  socket.close(4001, reason);
+  scheduleScopeReconnect(true);
+}
+
+async function connectScopeStream() {
+  if (state.scope.socket) return;
   if (state.scope.source !== 'video' && state.scope.source !== 'websocket') return;
 
   const source = $('scopeStreamUrl').value.trim();
@@ -1615,28 +2402,57 @@ async function connectScopeStream() {
   const accessKey = $('scopeAccessKey').value;
   if (accessKey) url.searchParams.set('key', accessKey);
   saveScopeSettings();
+  if (!state.scope.connectionWanted) state.scope.connectionSession += 1;
+  state.scope.connectionWanted = true;
+  clearTimeout(state.scope.reconnectTimer);
+  state.scope.reconnectTimer = null;
   const socket = new WebSocket(url.href);
-  if (state.scope.reconnectTimer) {
-    clearTimeout(state.scope.reconnectTimer);
-    state.scope.reconnectTimer = 0;
-  }
   if (state.scope.source === 'video') socket.binaryType = 'arraybuffer';
   state.scope.socket = socket;
   state.scope.frame = null;
-  state.scope.screenshot = null;
+  if (!state.scope.previewActive) state.scope.screenshot = null;
   state.scope.frameCount = 0;
   closeVideoDecoder();
+  state.scope.lastFrameAt = null;
+  state.scope.streamError = '';
   state.scope.videoFrameCount = 0;
   state.scope.videoFpsCounter = { startedAt: performance.now(), frames: 0, fps: 0 };
   setScopeStatus('连接中', 'running');
   syncScopeControls();
   let socketOpened = false;
+  const connectTimer = setTimeout(() => {
+    if (state.scope.socket === socket && socket.readyState === WebSocket.CONNECTING) reconnectStalledScope(socket, 'Connection timed out');
+  }, SCOPE_STREAM_IDLE_MS);
 
   socket.addEventListener('open', () => {
     if (state.scope.socket !== socket) return;
     socketOpened = true;
+    clearTimeout(connectTimer);
+    state.scope.streamOpenedAt = performance.now();
+    state.scope.lastHeartbeatAt = state.scope.streamOpenedAt;
+    state.scope.lastMessageAt = performance.now();
+    clearInterval(state.scope.heartbeatTimer);
+    state.scope.heartbeatTimer = setInterval(() => {
+      if (state.scope.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
+      if (document.hidden) return;
+      updateScopeStreamHealth();
+      const frameAge = performance.now() - (state.scope.lastFrameAt ?? state.scope.streamOpenedAt);
+      if (state.scope.source === 'video' && (frameAge >= SCOPE_STREAM_IDLE_MS || state.scope.previewActive)) {
+        requestScopePreview(socket);
+        if (frameAge >= SCOPE_STREAM_IDLE_MS && !state.scope.captureBusy && !state.scope.settingsBusy) {
+          reconnectStalledScope(socket, 'Video frames stalled');
+          return;
+        }
+      }
+      if (performance.now() - state.scope.lastMessageAt >= SCOPE_STREAM_IDLE_MS) {
+        log('示波器连接无响应，正在重新连接。');
+        reconnectStalledScope(socket, 'Heartbeat timed out');
+      } else if (performance.now() - state.scope.lastHeartbeatAt >= SCOPE_HEARTBEAT_INTERVAL_MS) {
+        state.scope.lastHeartbeatAt = performance.now();
+        socket.send(JSON.stringify({ type: 'heartbeat' }));
+      }
+    }, SCOPE_STREAM_WATCHDOG_MS);
     if (state.scope.source === 'video') {
-      state.scope.reconnectAttempt = 0;
       setScopeStatus('等待 H.264 视频流', 'running');
       log(`高帧率视频桥已连接：RIGOL MHO 5054 / ${scopeIp}:9001`);
     } else {
@@ -1654,6 +2470,8 @@ async function connectScopeStream() {
   });
   socket.addEventListener('message', (event) => {
     if (state.scope.socket !== socket) return;
+    state.scope.lastMessageAt = performance.now();
+    state.scope.reconnectAttempts = 0;
     if (state.scope.source === 'video') {
       void handleScopeVideoMessage(event.data).catch((error) => {
         setScopeStatus('视频数据错误', 'fail');
@@ -1668,24 +2486,59 @@ async function connectScopeStream() {
   });
   socket.addEventListener('error', () => {
     if (state.scope.socket !== socket) return;
-    setScopeStatus('示波器重连中', 'running');
-    log(`示波器连接暂时中断，将自动重连（${scopeIp}）`);
+    setScopeStatus('连接失败', 'fail');
+    log(`连接示波器失败：请确认数据桥已启动，访问密钥、示波器 IP 和网络配置正确（${scopeIp}）`);
   });
   socket.addEventListener('close', () => {
+    clearTimeout(connectTimer);
     if (state.scope.socket !== socket) return;
+    clearInterval(state.scope.heartbeatTimer);
+    state.scope.heartbeatTimer = null;
     state.scope.socket = null;
     closeVideoDecoder();
     syncScopeControls();
-    if (!socketOpened) {
-      setScopeStatus('示波器重连中', 'running');
+    if (state.scope.connectionWanted) {
+      log(socketOpened ? '示波器连接中断，将自动重新连接。' : '示波器连接失败，将继续重试；请检查数据桥和访问密钥。');
+      scheduleScopeReconnect();
+    } else if (!socketOpened) {
+      setScopeStatus('连接失败 · 请检查数据桥和访问密钥', 'fail');
     } else {
-      setScopeStatus('示波器重连中', 'running');
+      setScopeStatus('示波器已断开', 'pending');
     }
-    scheduleScopeReconnect();
   });
 }
 
+async function receiveScopeScreenshot(message, socket, preview = false, session = state.scope.connectionSession) {
+  if (!message || message.type !== 'screenshot') throw new Error('Missing scope screenshot response');
+  const dataUrl = typeof message.dataUrl === 'string' ? message.dataUrl
+    : typeof message.data === 'string' ? (message.data.startsWith('data:') ? message.data
+      : `data:${message.mimeType || 'image/jpeg'};base64,${message.data}`) : '';
+  if (!dataUrl.startsWith('data:image/')) throw new Error('Invalid scope screenshot image');
+  const image = new Image();
+  await new Promise((resolve, reject) => {
+    image.onload = resolve;
+    image.onerror = () => reject(new Error('Scope screenshot could not be decoded'));
+    image.src = dataUrl;
+  });
+  if (!state.scope.connectionWanted || (preview ? state.scope.connectionSession !== session
+      || (state.scope.lastFrameAt !== null && performance.now() - state.scope.lastFrameAt < SCOPE_STREAM_IDLE_MS)
+      : state.scope.socket !== socket)) return;
+  state.scope.screenshot = image;
+  state.scope.frame = null;
+  state.scope.frameCount += 1;
+  state.scope.streamError = '';
+  state.scope.previewActive = preview;
+  if (preview) state.scope.lastPreviewAt = performance.now();
+  else state.scope.lastFrameAt = performance.now();
+  $('scopeFrameInfo').textContent = scopeSettingsText(
+    `${preview ? '兼容截图' : '截图'} ${state.scope.frameCount} · ${image.naturalWidth}×${image.naturalHeight} · ${new Date().toLocaleTimeString()}`,
+    `${preview ? 'Fallback screenshot' : 'Screenshot'} ${state.scope.frameCount} · ${image.naturalWidth}×${image.naturalHeight} · ${new Date().toLocaleTimeString()}`);
+  updateScopeStreamHealth();
+  drawScopeMonitor();
+}
+
 async function handleScopeStreamMessage(data) {
+  const socket = state.scope.socket;
   let text;
   if (typeof data === 'string') {
     text = data;
@@ -1725,6 +2578,8 @@ async function handleScopeStreamMessage(data) {
     state.scope.frame = message;
     state.scope.screenshot = null;
     state.scope.frameCount += 1;
+    state.scope.lastFrameAt = performance.now();
+    state.scope.streamError = '';
     $('scopeFrameInfo').textContent = `波形帧 ${state.scope.frameCount} · ${channels.length} 通道`;
     setScopeStatus('示波器在线 · 实时', 'pass');
     drawScopeMonitor();
@@ -1732,39 +2587,15 @@ async function handleScopeStreamMessage(data) {
   }
 
   if (message.type === 'screenshot') {
-    const dataUrl = typeof message.dataUrl === 'string'
-      ? message.dataUrl
-      : typeof message.data === 'string'
-        ? (message.data.startsWith('data:')
-          ? message.data
-          : `data:${message.mimeType || 'image/png'};base64,${message.data}`)
-        : '';
-    if (!dataUrl.startsWith('data:image/')) {
-      throw new Error('外部示波器截图格式无效：dataUrl 必须为 image/* data URL');
-    }
-    const image = new Image();
-    image.addEventListener('load', () => {
-      state.scope.screenshot = image;
-      state.scope.frame = null;
-      state.scope.frameCount += 1;
-      const captureTime = Number(message.capturedAt);
-      const timeLabel = Number.isFinite(captureTime)
-        ? new Date(captureTime * 1000).toLocaleTimeString()
-        : '';
-      $('scopeFrameInfo').textContent =
-        `截图帧 ${state.scope.frameCount} · ${image.naturalWidth}×${image.naturalHeight}${timeLabel ? ` · ${timeLabel}` : ''}`;
-      setScopeStatus('示波器在线 · 实时截图', 'pass');
-      drawScopeMonitor();
-    });
-    image.addEventListener('error', () => log('收到示波器截图，但图像解码失败'));
-    image.src = dataUrl;
+    await receiveScopeScreenshot(message, socket);
   }
 }
 
 function closeVideoDecoder() {
   state.scope.videoGeneration += 1;
   state.scope.videoQueue = [];
-  state.scope.videoParameterBytes = null;
+  state.scope.videoParameterSets = {};
+  state.scope.videoNeedsKeyFrame = true;
   state.scope.videoPumping = false;
   if (state.scope.videoFrameRequest) {
     cancelAnimationFrame(state.scope.videoFrameRequest);
@@ -1776,6 +2607,12 @@ function closeVideoDecoder() {
     // A newly closed VideoFrame can be released by the browser first.
   }
   state.scope.pendingVideoFrame = null;
+  try {
+    state.scope.lastVideoFrame?.close();
+  } catch (_) {
+    // Release the retained display frame when the stream is closed.
+  }
+  state.scope.lastVideoFrame = null;
   try {
     if (state.scope.videoDecoder?.state !== 'closed') {
       state.scope.videoDecoder?.close();
@@ -1833,8 +2670,18 @@ function renderVideoFrame() {
   state.scope.pendingVideoFrame = null;
   try {
     drawVideoFrame(frame);
+    // Keep one decoded frame so resizing also works while the scope is paused.
+    state.scope.lastVideoFrame?.close();
+    state.scope.lastVideoFrame = frame;
+    const needsStatus = state.scope.lastFrameAt === null || state.scope.previewActive || state.scope.streamError;
+    state.scope.lastFrameAt = performance.now();
+    state.scope.reconnectAttempts = 0;
+    state.scope.previewActive = false;
+    state.scope.screenshot = null;
+    state.scope.streamError = '';
+    if (needsStatus) updateScopeStreamHealth();
   } finally {
-    frame.close();
+    if (state.scope.lastVideoFrame !== frame) frame.close();
   }
 }
 
@@ -1867,9 +2714,9 @@ async function configureVideoDecoder(bytes, generation) {
       }
       state.scope.videoFrameCount += 1;
       if (state.scope.videoFrameCount === 1) {
-        setScopeStatus('示波器在线 · H.264 高帧率', 'pass');
         $('scopeFrameInfo').textContent =
-          `H.264 第 1 帧 · ${frame.displayWidth}×${frame.displayHeight}`;
+          scopeSettingsText(`H.264 第 1 帧 · ${frame.displayWidth}×${frame.displayHeight}`,
+            `H.264 frame 1 · ${frame.displayWidth}×${frame.displayHeight}`);
       }
       const counter = state.scope.videoFpsCounter;
       counter.frames += 1;
@@ -1880,13 +2727,16 @@ async function configureVideoDecoder(bytes, generation) {
         counter.frames = 0;
         counter.startedAt = now;
         $('scopeFrameInfo').textContent =
-          `H.264 ${state.scope.videoFrameCount} 帧 · ${frame.displayWidth}×${frame.displayHeight} · ${counter.fps.toFixed(1)} 帧/秒`;
+          scopeSettingsText(`H.264 ${state.scope.videoFrameCount} 帧 · ${frame.displayWidth}×${frame.displayHeight} · ${counter.fps.toFixed(1)} 帧/秒`,
+            `H.264 ${state.scope.videoFrameCount} frames · ${frame.displayWidth}×${frame.displayHeight} · ${counter.fps.toFixed(1)} fps`);
       }
     },
     error(error) {
       if (generation !== state.scope.videoGeneration) return;
+      state.scope.streamError = error.message || 'Video decoder failed';
       setScopeStatus('视频解码失败', 'fail');
       log(`RIGOL H.264 解码失败：${error.message || error}`);
+      state.scope.socket?.close(4002, 'Video decode failed');
     },
   });
   decoder.configure(config);
@@ -1903,31 +2753,39 @@ async function pumpVideoFrames() {
       const bytes = state.scope.videoQueue.shift();
       const nals = h264NalInfo(bytes);
       const hasIdr = nals.some((nal) => nal.type === 5);
-      const hasParameterSet = nals.some((nal) => nal.type === 7 || nal.type === 8);
-      if (!state.scope.videoDecoder) {
-        if (h264Codec(bytes)) {
-          const configured = await configureVideoDecoder(bytes, generation);
-          if (!configured || generation !== state.scope.videoGeneration) return;
-        }
-        if (!hasIdr) {
-          if (hasParameterSet) state.scope.videoParameterBytes = bytes;
-          continue;
+      for (let index = 0; index < nals.length; index += 1) {
+        const nal = nals[index];
+        if (nal.type === 7 || nal.type === 8) {
+          state.scope.videoParameterSets[nal.type] = bytes.slice(nal.start, nals[index + 1]?.start ?? bytes.length);
         }
       }
-      if (!hasIdr && !state.scope.videoFrameCount) continue;
-      const payload = hasIdr && state.scope.videoParameterBytes
-        ? concatBytes(state.scope.videoParameterBytes, bytes)
-        : bytes;
+      if (!nals.some((nal) => nal.type === 1 || nal.type === 5)) continue;
+      if (!state.scope.videoDecoder) {
+        const parameters = state.scope.videoParameterSets;
+        if (!hasIdr || !parameters[7] || !parameters[8]) continue;
+        const configured = await configureVideoDecoder(parameters[7], generation);
+        if (!configured || generation !== state.scope.videoGeneration) return;
+      }
+      if (!hasIdr && state.scope.videoNeedsKeyFrame) continue;
+      let payload = bytes;
+      if (hasIdr) {
+        const missing = [7, 8].filter((type) => !nals.some((nal) => nal.type === type));
+        for (const type of missing.reverse()) payload = concatBytes(state.scope.videoParameterSets[type], payload);
+      }
       state.scope.videoDecoder.decode(new EncodedVideoChunk({
         type: hasIdr ? 'key' : 'delta',
         timestamp: Math.round(performance.now() * 1000),
         data: payload,
       }));
-      if (hasIdr) state.scope.videoParameterBytes = null;
+      // Submission is enough to allow deltas; output may be buffered until later.
+      if (hasIdr) state.scope.videoNeedsKeyFrame = false;
     }
   } catch (error) {
+    if (generation !== state.scope.videoGeneration) return;
+    state.scope.streamError = error.message;
     setScopeStatus('视频解码失败', 'fail');
     log(`RIGOL H.264 解码失败：${error.message}`);
+    state.scope.socket?.close(4002, 'Video decode failed');
   } finally {
     if (generation === state.scope.videoGeneration) {
       state.scope.videoPumping = false;
@@ -1939,10 +2797,12 @@ async function pumpVideoFrames() {
 }
 
 async function handleScopeVideoMessage(data) {
+  const generation = state.scope.videoGeneration;
   if (typeof data === 'string') {
     try {
       const message = JSON.parse(data);
       if (message.type === 'status' && message.state === 'error') {
+        state.scope.streamError = message.message || 'Video stream failed';
         setScopeStatus('示波器连接失败', 'fail');
         $('scopeFrameInfo').textContent = String(message.message || '无法读取 RIGOL 视频流');
         log(`RIGOL 视频流失败：${message.message || '未知错误'}`);
@@ -1955,12 +2815,15 @@ async function handleScopeVideoMessage(data) {
     return;
   }
   const buffer = data instanceof Blob ? await data.arrayBuffer() : data;
+  if (generation !== state.scope.videoGeneration) return;
   if (!(buffer instanceof ArrayBuffer)) return;
   state.scope.videoQueue.push(new Uint8Array(buffer));
   void pumpVideoFrames();
 }
 
 function clearScopeMonitor() {
+  state.scope.lastVideoFrame?.close();
+  state.scope.lastVideoFrame = null;
   if (state.scope.source === 'ble') {
     state.samples = [];
     $('sampleCount').textContent = '0 个采样';
@@ -1976,13 +2839,29 @@ function clearScopeMonitor() {
 }
 
 async function toggleScopeStream() {
-  if (state.scope.socket || state.scope.keepConnected) {
+  if (state.scope.connectionWanted || state.scope.socket) {
     disconnectScopeStream();
   } else {
-    state.scope.keepConnected = true;
-    state.scope.reconnectAttempt = 0;
     await connectScopeStream();
   }
+}
+
+function updateScopeExpandButton() {
+  const expanded = $('scopeStage').closest('.shell').classList.contains('scope-view-expanded');
+  $('scopeExpandBtn').textContent = activeLanguage === 'en'
+    ? (expanded ? 'Restore size' : 'Enlarge view')
+    : (expanded ? '恢复大小' : '放大画面');
+  $('scopeExpandBtn').setAttribute('aria-pressed', String(expanded));
+}
+
+function toggleScopeExpandedView() {
+  const monitor = $('scopeStage').closest('.live-monitor');
+  monitor.closest('.shell').classList.toggle('scope-view-expanded');
+  updateScopeExpandButton();
+  requestAnimationFrame(() => {
+    drawScopeMonitor();
+    monitor.scrollIntoView({ block: 'start', behavior: 'instant' });
+  });
 }
 
 async function toggleScopeFullscreen() {
@@ -2004,11 +2883,312 @@ function updateScopeFullscreenButton() {
   requestAnimationFrame(drawScopeMonitor);
 }
 
+function localizeSupplyControls() {
+  const english = activeLanguage === 'en';
+  const channel = $('supplyChannel').value;
+  $('supplyOutputOnBtn').textContent = english ? `Enable CH${channel} output` : `开启 CH${channel} 输出`;
+  $('supplyOutputOffBtn').textContent = english ? `Disable CH${channel} output` : `关闭 CH${channel} 输出`;
+  const output = state.supply.output;
+  $('supplyOutputStatus').textContent = output === null
+    ? (english ? `CH${channel} output: unknown — read current settings.` : `CH${channel} 输出：未知，请读取当前设置。`)
+    : (english ? `CH${channel} output: ${output ? 'ON' : 'OFF'} (read back)` : `CH${channel} 输出：${output ? '开启' : '关闭'}（仪器回读）`);
+  $('supplyOutputStatus').className = `generator-summary ${output === null ? 'idle' : output ? 'pass' : 'idle'}`;
+  $('supplyIp').placeholder = english ? 'Enter instrument IP' : '请输入仪器 IP';
+  for (const id of ['supplyVoltage', 'supplyCurrent']) {
+    $(id).placeholder = english ? 'Read or enter a value' : '先读取或输入';
+  }
+  if (state.supply.status) {
+    const { zh, en } = state.supply.status;
+    $('supplySummary').textContent = english ? en : zh;
+  }
+}
+
+function setSupplyStatus(zh, en, level = 'idle') {
+  state.supply.status = { zh, en };
+  $('supplySummary').className = `generator-summary ${level}`;
+  localizeSupplyControls();
+}
+
+function syncSupplyControls() {
+  for (const control of $('supplyPanel').querySelectorAll('input, select, button')) {
+    control.disabled = state.supply.busy || state.instrumentsOffBusy;
+  }
+  $('supplyPanel').setAttribute('aria-busy', String(state.supply.busy));
+  syncInstrumentsOffControls();
+}
+
+function initializeSupplyControls() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(SUPPLY_SETTINGS_STORAGE_KEY) || '{}');
+    if (typeof saved.ip === 'string' && saved.ip.trim()) $('supplyIp').value = saved.ip.trim();
+    if (['1', '2'].includes(String(saved.channel))) $('supplyChannel').value = String(saved.channel);
+  } catch (_) { /* The form also works without storage. */ }
+  for (const id of ['supplyIp', 'supplyChannel']) {
+    $(id).addEventListener(id === 'supplyIp' ? 'input' : 'change', () => {
+      $('supplyVoltage').value = '';
+      $('supplyCurrent').value = '';
+      state.supply.output = null;
+      setSupplyStatus('填写或读取当前通道的电压与最大电流。', 'Enter or read voltage and maximum current for this channel.');
+      try {
+        localStorage.setItem(SUPPLY_SETTINGS_STORAGE_KEY, JSON.stringify({ ip: $('supplyIp').value.trim(), channel: $('supplyChannel').value }));
+      } catch (_) { /* Storage is optional. */ }
+    });
+  }
+  for (const id of ['supplyVoltage', 'supplyCurrent']) {
+    $(id).addEventListener('input', () => setSupplyStatus('参数已修改，点击应用写入电源。', 'Values edited. Click Apply to write them to the supply.'));
+  }
+  $('supplyReadBtn').addEventListener('click', () => run(() => updateSupply('read')));
+  $('supplyApplyBtn').addEventListener('click', () => run(() => updateSupply('apply')));
+  $('supplyOutputOnBtn').addEventListener('click', () => run(() => updateSupply('output', true)));
+  $('supplyOutputOffBtn').addEventListener('click', () => run(() => updateSupply('output', false)));
+}
+
+function sendSupplyCommand(command) {
+  const url = new URL($('scopeStreamUrl').value.trim());
+  if (!['ws:', 'wss:'].includes(url.protocol)) throw new Error('Bridge URL must use ws:// or wss://');
+  url.pathname = '/supply';
+  url.search = '';
+  url.hash = '';
+  if ($('scopeAccessKey').value) url.searchParams.set('key', $('scopeAccessKey').value);
+  const socket = new WebSocket(url.href);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { socket.close(); } catch (_) { /* Connection may already be closed. */ }
+      if (error) reject(error); else resolve(value);
+    };
+    const timer = setTimeout(() => finish(new Error('SPD3303X timeout. Check IP, network, and bridge version; read back before retrying.')), 15000);
+    socket.addEventListener('open', () => socket.send(JSON.stringify(command)));
+    socket.addEventListener('message', (event) => {
+      try {
+        const message = JSON.parse(String(event.data));
+        if (message.type !== 'supply') return;
+        if (['ok', 'warning'].includes(message.state)) finish(null, message);
+        else finish(new Error(message.message || 'SPD3303X operation failed'));
+      } catch (error) { finish(error); }
+    });
+    socket.addEventListener('error', () => finish(new Error('Cannot connect to supply bridge. Check bridge URL, access key, and updated scope_bridge.py.')));
+    socket.addEventListener('close', () => finish(new Error('Supply bridge disconnected. Update and restart scope_bridge.py.')));
+  });
+}
+
+async function updateSupply(action, enabled) {
+  if (state.supply.busy || state.instrumentsOffBusy) return;
+  try {
+    const octets = $('supplyIp').value.trim().split('.');
+    if (octets.length !== 4 || !octets.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)) {
+      throw new Error(scopeSettingsText('请输入有效的电源 IPv4 地址', 'Enter a valid power supply IPv4 address'));
+    }
+    const command = { type: action, ip: octets.map(Number).join('.'), channel: Number($('supplyChannel').value) };
+    if (![1, 2].includes(command.channel)) throw new Error('Select CH1 or CH2');
+    if (action === 'output') {
+      if (typeof enabled !== 'boolean') throw new Error('Output state must be ON or OFF');
+      command.enabled = enabled;
+    }
+    if (action === 'apply') {
+      for (const [key, id, maximum] of [['voltage', 'supplyVoltage', 32], ['current', 'supplyCurrent', 3.2]]) {
+        const value = $(id).value.trim() ? $(id).valueAsNumber : NaN;
+        if (!Number.isFinite(value) || value < 0 || value > maximum) {
+          throw new Error(scopeSettingsText(
+            key === 'voltage' ? '电压必须在 0–32 V 之间' : '最大电流必须在 0–3.2 A 之间',
+            `${key} must be between 0 and ${maximum} ${key === 'voltage' ? 'V' : 'A'}`,
+          ));
+        }
+        command[key] = value;
+      }
+    }
+    state.supply.busy = true;
+    syncSupplyControls();
+    setSupplyStatus('正在连接电源…', 'Connecting to the power supply…', 'running');
+    const response = await sendSupplyCommand(command);
+    const settings = response.settings;
+    if (!settings || settings.channel !== command.channel || !Number.isFinite(settings.voltage)
+        || settings.voltage < 0 || settings.voltage > 32 || !Number.isFinite(settings.current)
+        || settings.current < 0 || settings.current > 3.2 || typeof settings.output !== 'boolean') {
+      throw new Error(scopeSettingsText('SPD3303X 回读无效，请更新并重启数据桥。', 'Invalid SPD3303X readback. Update and restart the bridge.'));
+    }
+    state.supply.output = settings.output;
+    if (action !== 'output') {
+      $('supplyVoltage').value = String(settings.voltage);
+      $('supplyCurrent').value = String(settings.current);
+    }
+    const values = `CH${settings.channel} · ${settings.voltage} V · ${settings.current} A`;
+    const outputMismatch = action === 'output' && settings.output !== enabled;
+    const warning = response.state === 'warning' || outputMismatch;
+    const zh = action === 'output'
+      ? `${outputMismatch ? '输出开关未按要求生效，实际' : '已回读确认'} CH${settings.channel} 输出${settings.output ? '开启' : '关闭'}。仪器参数：${values}`
+      : response.voltageSkipped ? `最大电流未按要求生效，已停止写入电压。实际设置：${values}`
+      : warning ? `仪器实际值与请求不同，已显示回读值：${values}` : `${action === 'read' ? '已读取' : '已应用并回读'}：${values}`;
+    const en = action === 'output'
+      ? `${outputMismatch ? 'Output request was not accepted. Actual' : 'Verified'} CH${settings.channel} output: ${settings.output ? 'ON' : 'OFF'}. Instrument setpoints: ${values}`
+      : response.voltageSkipped ? `Current limit was not accepted; voltage was not changed. Actual settings: ${values}`
+      : warning ? `Instrument adjusted the request. Actual settings: ${values}` : `${action === 'read' ? 'Read' : 'Applied and verified'}: ${values}`;
+    setSupplyStatus(zh, en, warning ? 'warn' : 'pass');
+    log(`SPD3303X: ${values}, output ${settings.output ? 'ON' : 'OFF'}`);
+  } catch (error) {
+    state.supply.output = null;
+    const zh = `电源操作失败：${error.message}` + (action !== 'read' ? ' 写入可能已部分生效，请读取当前设置确认输出状态后再操作。' : '');
+    const en = `Supply operation failed: ${error.message}` + (action !== 'read' ? ' A partial write may have taken effect. Read current settings to confirm output state before retrying.' : '');
+    setSupplyStatus(zh, en, 'fail');
+  } finally {
+    state.supply.busy = false;
+    syncSupplyControls();
+  }
+}
+
+function syncInstrumentsOffControls() {
+  const button = $('instrumentsOffBtn');
+  if (!button) return;
+  button.disabled = Boolean(state.instrumentsOffBusy || state.scope.settingsBusy || state.scope.captureBusy
+    || state.supply.busy || state.autoTest.running || $('generatorStatus').classList.contains('running'));
+  button.setAttribute('aria-busy', String(Boolean(state.instrumentsOffBusy)));
+}
+
+function localizeInstrumentsOff() {
+  const status = state.instrumentsOffStatus || {
+    zh: '尚未发送关闭输出与暂停指令。正在执行仪器操作时，请等待其结束。',
+    en: 'No output-off or acquisition-stop command sent. Wait for any active instrument operation to finish.', level: 'idle',
+  };
+  $('instrumentsOffStatus').textContent = scopeSettingsText(status.zh, status.en);
+  $('instrumentsOffStatus').className = `scope-settings-status ${status.level}`;
+}
+
+function setInstrumentsOffStatus(zh, en, level) {
+  state.instrumentsOffStatus = { zh, en, level };
+  localizeInstrumentsOff();
+}
+
+function sendInstrumentsOffCommand(command) {
+  const url = new URL($('scopeStreamUrl').value.trim());
+  if (!['ws:', 'wss:'].includes(url.protocol)) throw new Error('Bridge URL must use ws:// or wss://');
+  url.pathname = '/instruments';
+  url.search = '';
+  url.hash = '';
+  if ($('scopeAccessKey').value) url.searchParams.set('key', $('scopeAccessKey').value);
+  const socket = new WebSocket(url.href);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.close();
+      callback(value);
+    };
+    const timer = setTimeout(() => finish(reject, new Error('Shutdown timed out; read instrument states before retrying')), 25000);
+    socket.addEventListener('open', () => socket.send(JSON.stringify(command)));
+    socket.addEventListener('message', (event) => {
+      try {
+        const message = JSON.parse(String(event.data));
+        if (message.type !== 'instruments') return;
+        if (['ok', 'warning'].includes(message.state)) finish(resolve, message);
+        else finish(reject, new Error(message.message || 'Instrument shutdown failed'));
+      } catch (error) { finish(reject, error); }
+    });
+    socket.addEventListener('error', () => finish(reject, new Error('Cannot connect to instrument bridge; check its address and access key')));
+    socket.addEventListener('close', () => finish(reject, new Error('Bridge closed before shutdown confirmation; update and restart the bridge')));
+  });
+}
+
+async function shutdownAllInstruments() {
+  syncInstrumentsOffControls();
+  if ($('instrumentsOffBtn').disabled) return;
+  state.instrumentsOffBusy = true;
+  disconnectScopeStream();
+  syncAutomationControls();
+  syncScopeSettingsControls();
+  syncSupplyControls();
+  setInstrumentsOffStatus('正在逐项关闭仪器输出并停止采集…', 'Disabling instrument outputs and stopping acquisition…', 'running');
+  const bleShutdown = async () => {
+    if (!state.device?.gatt?.connected) return ['ASC：BLE 未连接，未确认断电。', 'ASC: BLE disconnected; power-off could not be confirmed.', 'warn'];
+    let timer;
+    try {
+      // Queue only the idempotent OFF before the timeout. A late completion
+      // must never resume a pending operation or send a new command.
+      await Promise.race([
+        (async () => {
+          await state.chars.ctrl.writeValueWithResponse(packCtrl(CTRL.POWER_OFF, 0, 0));
+          const value = await state.chars.status.readValue();
+          const actual = parseStatus(value);
+          updateStatus(actual);
+          if (actual.flags & 1) throw new Error('Power-off readback not confirmed');
+        })(),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('ASC power-off timed out')), 8000); }),
+      ]);
+      return ['ASC：已确认断电并断开 BLE。', 'ASC: power-off confirmed; BLE disconnected.', 'pass'];
+    } catch (error) {
+      return [`ASC：断电未确认（${error.message}）。`, `ASC: power-off not confirmed (${error.message}).`, 'warn'];
+    } finally {
+      clearTimeout(timer);
+      await disconnect();
+    }
+  };
+  try {
+    const command = { type: 'shutdown', generator: { ip: $('generatorIp').value.trim(), port: DEFAULT_GENERATOR_PORT },
+      supply: { ip: $('supplyIp').value.trim(), port: 5025 },
+      scope: { ip: $('scopeInstrumentIp').value.trim(), port: DEFAULT_SCOPE_PORT } };
+    if (state.scope.previewRequest) await state.scope.previewRequest;
+    const [remote, ble] = await Promise.allSettled([Promise.resolve().then(() => sendInstrumentsOffCommand(command)), bleShutdown()]);
+    const zh = []; const en = [];
+    let level = 'pass';
+    if (remote.status === 'fulfilled') {
+      const results = remote.value.results;
+      if (!Array.isArray(results) || ['generator', 'supply', 'scope'].some((name) => results.filter((item) => item.instrument === name).length !== 1)) {
+        throw new Error('Incomplete shutdown response; update and restart the bridge');
+      }
+      for (const result of results) {
+        const ok = result.state === 'ok';
+        if (!ok) level = result.state === 'error' ? 'fail' : level === 'fail' ? 'fail' : 'warn';
+        if (result.instrument === 'generator') {
+          zh.push(ok ? 'DG4102：CH1、CH2 输出已关闭。' : `DG4102：输出关闭未确认（${result.message || 'No confirmation'}）。`);
+          en.push(ok ? 'DG4102: CH1/CH2 outputs OFF.' : `DG4102: output-off not confirmed (${result.message || 'No confirmation'}).`);
+          setGeneratorStatus(ok ? '输出已关闭' : '关闭失败', ok ? 'pass' : 'fail');
+          $('generatorSummary').textContent = zh.at(-1);
+          $('generatorSummary').className = `generator-summary ${ok ? 'pass' : 'fail'}`;
+        } else if (result.instrument === 'supply') {
+          const verified = result.state === 'warning' && result.settings?.timersOff === true;
+          const z = verified ? 'SPD3303X：CH1/CH2 及定时器已确认关闭；CH3 已发送关闭，需面板确认。' : `SPD3303X：输出关闭未确认（${result.message || 'No confirmation'}）。`;
+          const e = verified ? 'SPD3303X: CH1/CH2 and timers OFF confirmed; CH3 OFF sent, verify on its panel.' : `SPD3303X: output-off not confirmed (${result.message || 'No confirmation'}).`;
+          zh.push(z); en.push(e);
+          state.supply.output = verified ? false : null;
+          setSupplyStatus(z, e, verified ? 'warn' : 'fail');
+        } else {
+          zh.push(ok ? '示波器：已暂停并断开，自动重连已关闭。' : `示波器：画面已断开，暂停未确认（${result.message || 'No confirmation'}）。`);
+          en.push(ok ? 'Scope: stopped and disconnected; reconnect disabled.' : `Scope: stream disconnected; STOP not confirmed (${result.message || 'No confirmation'}).`);
+          setScopeAcquisitionStatus(zh.at(-1), en.at(-1), ok ? 'pass' : 'fail');
+        }
+      }
+    } else {
+      level = 'fail';
+      zh.push(`仪器输出关闭与暂停未确认：${remote.reason.message}。`);
+      en.push(`Instrument output-off and acquisition stop not confirmed: ${remote.reason.message}.`);
+    }
+    if (ble.status === 'fulfilled') {
+      zh.push(ble.value[0]); en.push(ble.value[1]);
+      if (ble.value[2] === 'warn' && level !== 'fail') level = 'warn';
+    } else {
+      zh.push('ASC 断电未确认。'); en.push('ASC power-off not confirmed.'); level = 'fail';
+    }
+    setInstrumentsOffStatus(zh.join(' '), en.join(' '), level);
+    log(en.join(' '));
+  } catch (error) {
+    setInstrumentsOffStatus(`关闭输出与暂停未完整确认：${error.message}。请检查各仪器状态。`,
+      `Output-off and acquisition stop were not fully confirmed: ${error.message}. Check each instrument.`, 'fail');
+  } finally {
+    state.instrumentsOffBusy = false;
+    syncAutomationControls(); syncScopeSettingsControls(); syncSupplyControls();
+  }
+}
+
 function setGeneratorStatus(text, level = 'pending') {
   const status = $('generatorStatus');
   status.textContent = text;
   status.classList.remove('pending', 'running', 'pass', 'warn', 'fail', 'blocked');
   status.classList.add(level);
+  syncInstrumentsOffControls();
 }
 
 function generatorWaveformLabel(waveform) {
@@ -2104,6 +3284,9 @@ function renderGeneratorPreview() {
 }
 
 function sendGeneratorCommand(command) {
+  if (state.scope.captureBusy || state.instrumentsOffBusy) return Promise.reject(new Error(scopeSettingsText(
+    '正在保存示波器记录，请等待保存结束后再操作信号发生器。', 'A scope record is being saved. Wait before controlling the generator.',
+  )));
   let bridgeUrl;
   try {
     bridgeUrl = new URL($('scopeStreamUrl').value.trim());
@@ -3940,12 +5123,17 @@ function drawScopeScreenshot(image) {
 }
 
 function drawScopeMonitor() {
+  const hasVideoFrame = state.scope.source === 'video' && state.scope.lastVideoFrame;
   const hasBleSamples = state.scope.source === 'ble' && state.samples.length > 0;
   const hasExternalFrame = state.scope.source === 'websocket' && state.scope.frame;
-  const hasScreenshot = state.scope.source === 'websocket' && state.scope.screenshot;
-  $('scopeEmpty').classList.toggle('hidden', Boolean(hasBleSamples || hasExternalFrame || hasScreenshot));
+  const hasScreenshot = (state.scope.source === 'websocket' || state.scope.previewActive) && state.scope.screenshot;
+  $('scopeEmpty').classList.toggle('hidden', Boolean(hasVideoFrame || hasBleSamples || hasExternalFrame || hasScreenshot));
 
-  if (hasBleSamples) {
+  if (hasScreenshot && state.scope.previewActive) {
+    drawScopeScreenshot(state.scope.screenshot);
+  } else if (hasVideoFrame) {
+    drawVideoFrame(state.scope.lastVideoFrame);
+  } else if (hasBleSamples) {
     drawScopeBleSamples();
   } else if (hasScreenshot) {
     drawScopeScreenshot(state.scope.screenshot);
@@ -4559,6 +5747,10 @@ function initializeChannelControls() {
 
 function bindUi() {
   initializeChannelControls();
+  initializeScopeSettings();
+  initializeScopeCapture();
+  initializeSupplyControls();
+  $('instrumentsOffBtn').addEventListener('click', () => { void shutdownAllInstruments(); });
   initLanguageControl();
   ensureProfileEntries();
   restoreScopeSettings();
@@ -4575,6 +5767,7 @@ function bindUi() {
   $('scopeSourceOption').addEventListener('change', () => setScopeSource($('scopeSourceOption').value));
   $('scopeConnectBtn').addEventListener('click', () => run(toggleScopeStream));
   $('scopeClearBtn').addEventListener('click', clearScopeMonitor);
+  $('scopeExpandBtn').addEventListener('click', toggleScopeExpandedView);
   $('scopeFullscreenBtn').addEventListener('click', () => run(toggleScopeFullscreen));
   $('scopeInstrumentIp').addEventListener('input', () => {
     saveScopeSettings();
@@ -4715,6 +5908,9 @@ function bindUi() {
   });
   document.addEventListener('fullscreenchange', updateScopeFullscreenButton);
   window.addEventListener('beforeunload', () => {
+    state.scope.connectionWanted = false;
+    clearTimeout(state.scope.reconnectTimer);
+    clearInterval(state.scope.heartbeatTimer);
     state.scope.socket?.close();
     closeVideoDecoder();
   });
@@ -4726,6 +5922,7 @@ function bindUi() {
 }
 
 async function run(task) {
+  if (state.instrumentsOffBusy) return;
   try {
     await task();
   } catch (error) {

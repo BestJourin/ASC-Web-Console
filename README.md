@@ -38,12 +38,22 @@ selected language is stored only in the browser's local storage.
   `PW_AMPIN`, `PW_PGA`, `PW_SAMPAMP`, and `PW_COMP`, with protected masked
   writes and per-field readback decoding.
 - A guarded one-click bring-up workflow that connects a Sivy-prefixed BLE
-  device, runs the 29-register I2C reference test, configures only CH0 to a
-  32 mV threshold, and verifies the four CH0 registers.
+  device, runs the 29-register I2C reference test, configures only CH1 to a
+  32 mV threshold, and verifies the four CH1 registers.
 - A native H.264 live-screen view for the RIGOL MHO 5054, decoded in the web
   page through WebCodecs.
+- **Enlarge view / 放大画面** expands the scope panel across the page and sizes
+  the screen to the browser window. The page stays scrollable and its controls
+  remain usable. Click **Restore size / 恢复大小** to return to the normal
+  layout. The existing Fullscreen button remains a separate option.
+- Independent CH1–CH4 vertical scales and signed vertical offsets, plus a
+  shared main timebase, with explicit writes and instrument readback.
+- One-click stop-and-save threshold tests: full acquisition-memory CSVs, instrument
+  screenshot, and test metadata, with per-threshold automatic trial numbering.
 - Explicit RIGOL DG4102 signal-generator setup for CH1 or CH2, triangle,
   sine, square, or pulse output, with configurable Vpp, frequency, and load.
+- A compact SIGLENT SPD3303X entry for CH1/CH2 voltage, maximum current, and
+  explicit per-channel output on/off with actual state readback.
 
 ## Opening the Published Console
 
@@ -62,7 +72,7 @@ the public URL until they are pushed, merged, and deployed by GitHub Actions.
 
 The one exception is the real RIGOL oscilloscope screen. A public web page
 cannot open the oscilloscope's raw TCP/SCPI connection, so a small local bridge
-must be running on the test PC. Bluetooth, the I2C test, and CH0 configuration
+must be running on the test PC. Bluetooth, the I2C test, and CH1 configuration
 still work without that bridge.
 
 ## One-Click Bring-Up
@@ -73,7 +83,7 @@ The workflow intentionally stops if a prerequisite fails:
 | --- | --- | --- |
 | BLE connection | The browser picker returns a device whose advertised name starts with `Sivy`. | No later step runs. |
 | I2C reference test | All 29 results are received, with zero I2C errors and a reference table matching the web console. | Numeric value-only mismatches produce a warning and continue. Communication, incomplete, unknown, or firmware-reference failures stop the workflow. |
-| CH0 configuration | Confirm-write is selected, VTH is set to `32 mV`, and all four masked writes read back correctly. | CH1 through CH3 are not written. A write or readback mismatch stops with a failure result. |
+| CH1 configuration | PGA is set to `1x` (`0x3`), confirm-write is selected, VTH is set to `32 mV`, and all four masked writes read back correctly. | CH0, CH2, and CH3 are not written. A write or readback mismatch stops with a failure result. |
 
 The primary action is **一键连接并测试** near the top of the page. It opens the
 browser-native Bluetooth picker with the `Sivy` name prefix. Web Bluetooth
@@ -105,10 +115,63 @@ Opening the published GitHub Pages console from anywhere does not remove the
 need for a bridge: the public page cannot open the oscilloscope's TCP video or
 SCPI ports directly. The bridge may run locally or as a permanent lab gateway.
 
+After **Connect scope**, the page keeps the connection requested until you click
+**Disconnect scope**, change source, close the page, or use instrument shutdown.
+The video handshake has an 8-second timeout, but the established stream has no
+idle-frame deadline, so pausing the instrument does not expire the connection.
+Instrument Ping frames receive masked Pong replies on the instrument connection,
+including when a Ping interrupts a fragmented video message. The bridge reads
+the browser side as well, releasing the instrument stream on explicit disconnect.
+A 2-second heartbeat checks the complete browser–bridge–instrument path. If the
+connection stops responding for 5 seconds, the page starts a new connection
+immediately, without waiting for the old connection's close handshake. Failed
+connection attempts retry with 1/2/4/5-second backoff while the page stays open.
+The disconnect button remains available during backoff and cancels all retries.
+Network, power, and browser suspension can still interrupt transport; the page
+restores it automatically when available and displays the reconnecting state.
+
+An open video socket or a heartbeat does not mean that the screen is updating.
+The page reports online video only after a decoded frame is drawn. After about
+5 seconds without a displayed frame, it immediately reconnects the video stream
+even if heartbeats still arrive, and independently attempts a read-only SCPI
+screenshot through the authenticated control connection. Successful fallback
+screenshots refresh about every 2 seconds during recovery. Screenshot
+fallback is labeled separately and does not run or stop acquisition. Saving
+and setting operations wait for an active screenshot read and take priority.
+Update and restart the Python bridge for the `screen-read` action. A 250 ms
+watchdog detects the 5-second deadline; a new connection still takes network
+and decoder startup time. Explicit setting/save operations defer a frame-stall
+reconnect until they finish; manual disconnect cancels all automatic recovery.
+
+### Disable Outputs And Stop Acquisition
+
+The **Disable outputs and stop acquisition / 一键关闭输出并暂停** button sits near the top of
+the instrument configuration area. It uses the IP addresses currently displayed
+on the page and the authenticated `/instruments` bridge endpoint. One click:
+
+- Sends OFF to both DG4102 outputs and verifies both output states.
+- Disables both SPD3303X timers and sends OFF to CH1, CH2, and CH3, including in
+  tracking mode. CH1/CH2 and timer state are verified. The documented status
+  register has no CH3 output bit, so CH3 remains explicitly marked for panel verification.
+- Sends an explicit STOP to the scope, disconnects its stream, and cancels reconnect.
+- Sends ASC power-off and reads back its state when BLE is connected, then disconnects
+  BLE. An absent BLE connection is reported as unconfirmed power-off.
+
+The three network instruments are handled independently, so one offline or
+misconfigured instrument does not prevent attempts on the others. Every result
+is shown; missing confirmation is never described as successful output-off or STOP.
+Setpoint fields need not be valid and are not applied. Wait for a current
+instrument operation or capture to finish before using this button. It disables
+outputs/acquisition and does not disconnect AC power to the three instruments.
+True AC power control requires an additional controllable outlet or network PDU;
+none is configured or integrated yet, so instrument mains power must currently
+be switched off manually. Update
+and restart `scope_bridge.py`, and refresh the page after upgrading.
+
 ### Bridge Access Key And Public Deployment
 
 The page includes an **访问密钥** field and a configurable data-bridge URL.
-Every `/video`, `/scope`, and `/generator` WebSocket request includes that key
+Every `/video`, `/scope`, `/scope-control`, `/generator`, `/supply`, and `/instruments` WebSocket request includes that key
 when one is entered.
 
 For a public lab gateway, use a reverse proxy with a valid TLS certificate and
@@ -169,6 +232,249 @@ The default local bridge base address is:
 ws://127.0.0.1:8765
 ```
 
+### Threshold Test: Stop And Save
+
+Under the scope controls, **Threshold test recording / 阈值测试记录** provides
+an empty threshold/code field, an optional trial number, a default runs folder,
+an optional custom folder picker, and
+**Stop and save current data / 暂停并保存当前数据**. Threshold and trial number
+are never defaulted or restored from browser storage. The threshold is a test
+label and does not program the ASC or scope threshold.
+
+By default, the Python bridge saves directly to **`runs` beside
+`scope_bridge.py`**, currently `D:\时维\ASC-Web-Console\runs`. The folder is
+created automatically and ignored by Git. No browser folder selection is needed
+for this default. Each run is a separate subdirectory. The location belongs to
+the computer running the bridge; the success message shows its actual full path.
+Use **Use default runs folder / 使用默认 runs 文件夹** to restore this behavior.
+The bridge supports `--runs-dir` to explicitly select a different root.
+
+For a custom destination on the browser PC, click **Choose another save folder /
+选择其他保存文件夹** using desktop Chrome or Edge on HTTPS or localhost.
+Enter a label such as `32mV` or `0x04`. Clicking Save checks the scope state,
+sends `:STOP` only when it is not already stopped, verifies STOP, and exports
+every enabled CH1–CH4 analog channel. Acquisition remains stopped afterward.
+Name conflicts and creation of the run directory are checked before stopping.
+Custom browser folder selection/permission is also checked first.
+An already stopped scope is supported: it is saved without sending `:RUN` or
+another `:STOP`. Neither BLE nor the live video connection is required. A failed
+save shows the control/file error and any reserved path, with an incomplete
+marker retained. Only a confirmed completion is shown as saved.
+
+Each test is placed in its own folder, for example:
+
+```text
+runs/
+  32mV_4/
+    32mV_4_CH1.csv
+    32mV_4_CH2.csv
+    32mV_4.jpg
+    32mV_4.json
+```
+
+CSV columns are `time_s,voltage_V`. The export uses **RAW mode to read the full
+currently acquired memory of each enabled analog channel**, including samples
+outside the visible screen. It queries the stopped instrument's memory depth
+and reads every sample in consecutive batches of up to 10,000 points. ASCII
+voltage text is retained as returned by the instrument; the waveform preamble
+reconstructs the time axis.
+
+Each range change waits for operation completion and verifies START, STOP, and
+POINTS before reading. A completely framed short response is discarded and the
+same stopped range is retried up to three times, with source/mode verification;
+only a full valid block is written. A socket timeout/closed connection during
+waveform transfer opens a fresh connection and rechecks identity, STOP, depth,
+sample rate, acquisition type, timebase, preamble, scale, and offset before
+retrying that uncommitted chunk. Changed metadata or three failed attempts
+abort the save. The unusable buffered socket is discarded. Failures name the SCPI query or
+channel/range and are retained with partial point counts inside INCOMPLETE.txt.
+The running bridge build is shown by `/health` and in successful record metadata.
+Restart the bridge after updating Python code; refreshing the page alone does
+not update the running process.
+Screenshot requests use a separate connection with up to three attempts. A
+display-query timeout therefore cannot leave the waveform socket's buffered
+reader unusable. Repeated screenshot failure still aborts before successful
+completion; the screenshot is never replaced with an unrelated cached image.
+
+No 1,000-point screen limit or deliberate sampling
+reduction is applied. This is the current acquisition record, not historical
+recordings, digital channels, a vendor-native WFM file, or unprocessed ADC codes.
+The currently selected acquisition mode (including averaging/high resolution)
+determines the data stored in instrument memory.
+
+JSON records the label, trial, timestamp, scope identity, source IP, acquisition
+type, sample rate, memory depth, scales, offsets, main timebase, per-channel
+point counts, preambles, and warnings. The JPEG comes directly from the stopped
+instrument. Original remote waveform readout parameters are restored afterward
+where possible. Acquisition settings, memory depth, and sample rate are never
+changed to create a new capture.
+
+Each save also queries the DG4102 at the generator IP shown on the page, after
+the scope has stopped. The same JSON includes a `generator` object with instrument
+identity, IP, query timestamps, selected UI channel, and actual settings for both
+CH1 and CH2: waveform, amplitude and its instrument unit, frequency, voltage
+offset, output state, load, and ramp symmetry or square/pulse duty cycle when
+applicable. Unsaved form values are not treated as instrument readback. These
+queries do not change the generator settings or output. Both default and custom
+save folders use this behavior. If readback fails, scope files still save, while
+`generator.status` is `error`, its reason is recorded, and the page shows a warning.
+
+Large captures can take several minutes or longer and create large CSV files.
+The bridge writes bounded chunks directly to local disk by default, then sends
+small progress messages. In custom browser-folder mode, each chunk is acknowledged
+only after a successful browser file write. A progress indicator shows percent.
+Keep the page open and do not operate the scope during export. Each network I/O
+is bounded, the browser uses a renewable two-minute inactivity timeout, disk
+acknowledgements allow 90 seconds, and the overall operation allows up to 24
+hours. Point counts, selected RAW/ASCII mode, requested ranges, and STOP state
+are checked. Inconsistent depth, rejected RAW mode, short data, disconnects or
+disk failures cannot become successful partial captures. Older bridge/page
+protocols are rejected; update both together.
+
+With trial blank, the saving side scans its destination for the **same threshold**,
+then uses the highest existing trial number plus one (e.g. trials 1 and 3 → 4).
+Explicit trial numbers that already exist are rejected. Failed saves keep an
+`INCOMPLETE.txt` marker and reserve their number; they are not reported as
+successful. Existing records are never intentionally overwritten. Default runs
+use the existing scope lock plus exclusive directory/file creation. Custom-folder
+browser tabs serialize saves using the Web Locks API when available.
+
+Update and restart the Python bridge after upgrading the page. This feature
+uses the existing `/scope-control` connection and access key, with no additional
+runtime packages. Only the custom browser destination requires the browser's
+native user selection and permission. Default local saving uses protocol 3;
+the custom-folder stream retains protocol 2. Update bridge and page together.
+
+### SPD3303X Voltage, Maximum Current, And Output
+
+Expand **SIGLENT SPD3303X DC Power Supply / 直流电源 SIGLENT SPD3303X** below
+the signal generator. Enter the supply IP, select CH1 or CH2, enter voltage
+(0–32 V) and maximum current (0–3.2 A), then click **Apply voltage and current
+limit / 应用电压与最大电流**. **Read current settings** loads the selected
+channel's existing setpoints and actual output on/off state. Use **Enable CH1/CH2
+output / 开启 CH1/CH2 输出** or **Disable CH1/CH2 output / 关闭 CH1/CH2 输出**
+to explicitly turn the selected channel on or off. These buttons use setpoints
+already stored on the instrument; edited form values must be applied separately.
+No extra Python packages are required.
+
+The supply shares the existing bridge URL and access key. Update and restart
+`scope_bridge.py` after upgrading; remote proxies must forward `/supply`. The
+bridge connects over LAN SCPI port 5025 and verifies the SPD3303X identity.
+Application writes and verifies the current limit before changing voltage. If
+the current limit is not accepted, voltage is left unchanged and the page
+shows the actual settings. Output on/off state is preserved. Use independent mode with that channel's
+timer off for both setpoint changes and output control. A channel or IP change
+clears the old values and marks output state unknown. CH3 is not controlled here.
+
+The output action sends `OUTPut CH<n>,ON` or `OUTPut CH<n>,OFF` only for the
+selected channel. It never writes voltage/current or changes tracking/timers.
+Actual output is read from `SYSTem:STATus?` (bit 4 for CH1, bit 5 for CH2), with
+a warning if the instrument does not accept the requested state. The other
+channel output is checked for changes. Connection errors clear the displayed
+state to unknown and ask for a fresh read; commands are not automatically retried.
+Loading or refreshing the page never turns on the supply.
+
+Commands and status bits follow the official SPD3303X Quick Start, Remote
+control section (printed pages 25–31), available from Siglent's document
+download page. Restart the updated bridge and refresh the page to use output
+controls and state readback.
+
+### Oscilloscope Run/Stop And Single
+
+The **Scope acquisition control / 示波器采集控制** section is below the connection
+fields. **Run / Stop** reads the instrument status first, then starts a stopped
+scope or stops an active scope. **Single** matches the instrument's Single key:
+it arms one trigger and stops when the trigger condition is met; it does not
+force a trigger or save files. **Read acquisition status** refreshes the sampled
+status, including WAIT, RUN, AUTO, TD, or STOP. These controls work without BLE
+or the video stream. Update and restart the bridge when upgrading the page.
+
+The authenticated `/scope-control` endpoint uses `run-stop`, `single`, and
+`acquisition-read`. It verifies the MHO5054 identity, uses `:RUN`, `:STOP`, and
+`:SINGle`, and reads `:TRIGger:STATus?`; Single also checks `:TRIGger:SWEep?`. It
+does not wait for a Single acquisition to complete. The buttons share the scope
+operation lock and are disabled while a capture is being saved. Status is a
+sample from the latest action, rather than continuous monitoring. After a
+connection failure, read status before retrying a toggle.
+
+New acquisitions started with this page default to **10,000 points per channel**.
+The point-count selector also offers 100,000, 1,000,000, or keeping the instrument
+setting. Every page load starts at 10,000 points; old browser preferences cannot
+silently restore one million. Before `:RUN` from STOP or
+`:SINGle`, the bridge sets `:ACQuire:MDEPth`, verifies completion and reads the
+requested depth back. Failed verification prevents starting the acquisition.
+Changing the selector alone, reading status, pausing, and saving never resize a
+record. Saving an existing million-point record therefore still saves all one
+million points; start a new acquisition from the page to use the smaller depth.
+Restart the bridge and refresh the page after this update.
+The readout switches through NORM before RAW to clear the MHO5054 firmware's
+stale memory window after reducing depth. This does not restart acquisition.
+On 2026-11-17, real MHO5054 validation saved CH2/CH3/CH4 with 10,000 points each,
+a JPEG, and generator readback in `runs/32_9` in 1.58 seconds, remaining stopped.
+
+Offline analysis of `runs/16_3` found 12 main positive pulses on CH3/CH4 with
+recorded half-height widths of about 118–143 ns. Across its 500 µs record, 10,000
+uniform samples imply 50 ns spacing. All 12 exceeded 2.5 V in each of 100
+decimation phases, but only 2–3 samples remained above half height per pulse.
+This supports presence tests on these main pulses, not precise width or edge
+measurement. Few-nanosecond transients on other channels can be missed. A changed
+timebase or narrower near-threshold pulses need another sampling check; the
+simulation does not establish the instrument's real 10k acquisition behavior.
+Higher point counts remain available for these cases.
+
+### Oscilloscope Scale, Offset, And Timebase
+
+The **Oscilloscope scale and offset / 示波器量程与偏移** controls are below the
+live view. Update `scope_bridge.py` on the bridge PC and restart
+`start-scope-bridge.cmd` after upgrading the page. Remote reverse proxies must
+also forward WebSocket requests for `/scope-control`. An older bridge does not
+support these controls.
+
+1. Confirm the instrument IP, bridge URL, and access key. Click **Read all
+   settings / 读取全部设置** to load actual values for CH1–CH4 and the main timebase.
+   The controls also work without starting the video stream.
+2. Enter a channel's vertical scale in mV/div or V/div and its signed vertical
+   offset in mV or V. Click **Apply channel / 应用通道** on that row. Only the
+   selected channel's scale and offset are written.
+3. Enter the main timebase in ns/div, µs/div, ms/div, or s/div and click
+   **Apply timebase / 应用主时基**. The MHO5054 main timebase is shared by all
+   channels; independent timebases per channel are not provided by this control.
+
+Changing units converts the displayed number while preserving its value.
+CH2–CH4 start with fixed, editable page defaults: CH2 **100 mV/div, −2.7 V**
+offset; CH3 **1 V/div, −250 mV** offset; CH4 **1 V/div, −2.6 V** offset. These
+are not instrument readback and are sent only when **Apply channel** is clicked.
+CH1 and the main timebase start empty. Reading settings replaces the fields
+with actual instrument values; reloading the page restores the fixed defaults. Editing
+fields, connecting video, and changing language never apply settings. Values
+are written only after clicking Apply and are queried back over SCPI; the form
+then displays the actual instrument values. If the instrument rounds or clamps
+a setting, the page shows a warning instead of claiming an exact match.
+Available ranges depend on probe attenuation, input impedance, and the
+instrument. Offset uses the same signed voltage convention as the instrument.
+
+The dedicated `/scope-control` WebSocket uses `read`, `apply`, and `timebase`
+messages. The bridge sends `:CHANnel<n>:SCALe`, `:CHANnel<n>:OFFSet`, or
+`:TIMebase:MAIN:SCALe`, waits for `*OPC?`, and queries the actual settings.
+Control operations and screenshot capture are serialized; H.264 video remains
+on its separate connection. A write followed by a network failure may still
+have taken effect: read all settings again before retrying.
+
+Regression checks (Python uses only the standard library; browser checks
+require Node.js, Playwright, and an installed Microsoft Edge):
+
+```text
+python -m unittest discover -s tests -v
+node tests/scope_settings_browser.cjs
+node tests/instrument_integration.cjs
+```
+
+The last command starts the actual bridge and a local TCP/SCPI instrument
+simulator, then drives the page using real browser WebSockets. It connects
+only to loopback; it needs local TCP port 5025 to be free and exits without
+changing any laboratory instrument. See `tests/INSTRUMENT_AUDIT.md` for scope
+and hardware verification limits.
+
 The page no longer subscribes to the ASC `ADC_DATA` BLE notification, so
 routine BLE bandwidth is not consumed by unused debug samples. A generic
 waveform message remains available for future numeric-waveform sources:
@@ -228,9 +534,21 @@ a 50% duty cycle; triangle uses 50% ramp symmetry. Offset is set to 0 V. A
 separate **关闭当前通道** action disables output without changing the waveform
 settings.
 
+Waveforms are selected with `:SOURce<n>:FUNCtion:SHAPe <wave>`: `RAMP` for
+triangle, `SINusoid` for sine, `SQUare` for square, and `PULSe` for pulse.
+Triangle also sets and verifies `:SOURce<n>:FUNCtion:RAMP:SYMMetry 50`. A bare
+`:SOURce<n>:FUNCtion:RAMP` is not the waveform selection command and can leave
+the previous sine waveform selected, producing a `SIN` readback mismatch.
+The bridge verifies waveform, triangle symmetry, amplitude, and frequency
+before sending the requested output-on command. A failed check does not send
+output-on; it does not automatically turn off an output that was already on.
+Restart the updated Python bridge to apply this fix. The corrected sequence
+has been verified against the official DG4000 Programming Guide and local TCP
+instrument simulations; the waveform fix still needs physical verification.
+
 The test PC must be able to reach `192.168.110.11`. If the instrument address
 changes on another network, update it in the page. Generator control remains
-intentionally separate from the automated BLE/I2C/CH0 workflow.
+intentionally separate from the automated BLE/I2C/CH1 workflow.
 
 The page does not include VXI-11 or HiSLIP drivers. The included bridge uses
 the RIGOL raw SCPI socket for screenshots. Signal-generator control is outside
@@ -251,7 +569,9 @@ decoding can be added without changing the public page.
 
 ## Four-Channel Register Controls
 
-The channel panel maps the same writable fields independently across all four
+The channel panel sits directly below the instrument configuration section,
+above the general status and register-test panels, so VTH is easier to reach.
+It maps the same writable fields independently across all four
 register groups:
 
 | Channel | `CTRL` | `FEAT` | `AVG_WORKWIN` | `AVG_WAITWIN` |

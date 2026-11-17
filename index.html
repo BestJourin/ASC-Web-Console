@@ -8,7 +8,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sivy ASC Register Console</title>
   <link rel="icon" type="image/svg+xml" href="./assets/sivy_logo.svg?v=20260629-logo">
-  <link rel="stylesheet" href="./styles.css?v=20261105-rigol-secure-manual">
+  <link rel="stylesheet" href="./styles.css?v=20261117-capture-10k">
 </head>
 <body>
   <main class="shell">
@@ -79,9 +79,17 @@
             <button id="autoRunBtn" class="primary auto-run-btn" type="button">一键连接并测试</button>
           </div>
           <p class="workflow-intro">
-            依次连接 Sivy 蓝牙设备、执行 I²C 参考测试，并只配置 CH0 的 32 mV 阈值。
+            依次连接 Sivy 蓝牙设备、执行 I²C 参考测试，并只配置 CH1 的 32 mV 阈值。
             浏览器出于安全限制要求在选择器中人工点选一次 Sivy 设备，其余步骤自动完成。
           </p>
+          <section class="instruments-off" aria-labelledby="instrumentsOffTitle">
+            <div class="scope-settings-heading">
+              <h3 id="instrumentsOffTitle">仪器输出与采集控制</h3>
+              <button id="instrumentsOffBtn" type="button" class="danger">一键关闭输出并暂停</button>
+            </div>
+            <p class="scope-settings-note">关闭 DG4102 两路输出、SPD3303X 三路输出与定时器，暂停并断开示波器；已连接的 ASC 发送断电指令后断开 BLE。此操作不会切断三台仪器的交流供电；真正断电需要可控插座或网络 PDU，当前尚未配置。</p>
+            <p id="instrumentsOffStatus" class="scope-settings-status idle" role="status" aria-live="polite">尚未发送关闭输出与暂停指令。正在执行仪器操作时，请等待其结束。</p>
+          </section>
           <ol class="auto-step-list" aria-live="polite">
             <li id="autoStepConnect" class="auto-step pending">
               <span class="auto-step-index">1</span>
@@ -103,21 +111,21 @@
                 <p id="autoIicDetail">仅数值不匹配时给出警告并继续；I²C 通信错误会中止流程。</p>
               </div>
             </li>
-            <li id="autoStepCh0" class="auto-step pending">
+            <li id="autoStepCh1" class="auto-step pending">
               <span class="auto-step-index">3</span>
               <div class="auto-step-copy">
                 <div class="auto-step-title">
-                  <strong>配置 CH0 并回读校验</strong>
-                  <span id="autoCh0Status" class="auto-status pending">等待上一步</span>
+                  <strong>配置 CH1 并回读校验</strong>
+                  <span id="autoCh1Status" class="auto-status pending">等待上一步</span>
                 </div>
-                <p id="autoCh0Detail">勾选可写位确认，设置阈值 32 mV，执行掩码写入和四项寄存器回读。</p>
+                <p id="autoCh1Detail">勾选可写位确认，设置阈值 32 mV，执行掩码写入和四项寄存器回读。</p>
               </div>
             </li>
           </ol>
           <div class="workflow-progress">
             <progress id="autoProgress" value="0" max="3" aria-label="自动测试进度"></progress>
             <p id="autoOverallStatus" class="workflow-status idle" role="status">
-              待执行。蓝牙连接、测试结果和 CH0 回读会依次显示在这里。
+              待执行。蓝牙连接、测试结果和 CH1 回读会依次显示在这里。
             </p>
           </div>
 
@@ -175,6 +183,30 @@
               方波和脉冲默认使用 50% 占空比；三角波使用固定 50% 对称度。该操作不会加入一键自动测试。
             </p>
           </section>
+          <details id="supplyPanel" class="generator-panel supply-panel">
+            <summary class="supply-entry">
+              <span><span class="eyebrow">DC POWER SUPPLY</span><strong>直流电源 SIGLENT SPD3303X</strong></span>
+              <span class="supply-entry-action">展开控制</span>
+            </summary>
+            <div class="supply-panel-body">
+              <p class="generator-description">设置供给被测设备的电压与最大电流，并控制所选通道的输出。</p>
+              <div class="generator-grid">
+                <label>电源 IP<input id="supplyIp" type="text" inputmode="decimal" value="192.168.110.12" placeholder="请输入仪器 IP" autocomplete="off"></label>
+                <label>电源通道<select id="supplyChannel"><option value="1">CH1</option><option value="2">CH2</option></select></label>
+                <label>设定电压（V）<input id="supplyVoltage" type="number" min="0" max="32" step="0.001" placeholder="先读取或输入"></label>
+                <label>最大电流（A）<input id="supplyCurrent" type="number" min="0" max="3.2" step="0.001" placeholder="先读取或输入"></label>
+              </div>
+              <div class="button-row generator-actions">
+                <button id="supplyReadBtn" type="button">读取当前设置</button>
+                <button id="supplyApplyBtn" type="button" class="primary">应用电压与最大电流</button>
+                <button id="supplyOutputOnBtn" type="button">开启当前通道输出</button>
+                <button id="supplyOutputOffBtn" type="button">关闭当前通道输出</button>
+              </div>
+              <p id="supplyOutputStatus" class="generator-summary idle" role="status" aria-live="polite">输出状态尚未读取。</p>
+              <p id="supplySummary" class="generator-summary idle" role="status" aria-live="polite">填写电源 IP，选择通道后设置电压与最大电流。</p>
+              <p class="generator-note">共用现有数据桥。应用参数保持输出开关状态；开启或关闭输出仅操作所选通道，使用仪器中已生效的参数。修改参数后请先应用。请使用独立模式并关闭该通道定时器。</p>
+            </div>
+          </details>
         </div>
 
         <section class="live-monitor" aria-labelledby="liveMonitorTitle">
@@ -183,7 +215,10 @@
               <p class="eyebrow">LIVE SIGNAL</p>
               <h2 id="liveMonitorTitle">实时波形监视</h2>
             </div>
-            <span id="scopeConnectionStatus" class="auto-status pending" role="status" aria-live="polite">BLE 待连接</span>
+            <div class="live-monitor-actions">
+              <span id="scopeConnectionStatus" class="auto-status pending" role="status" aria-live="polite">BLE 待连接</span>
+              <button id="scopeExpandBtn" type="button" aria-pressed="false" aria-controls="scopeStage">放大画面</button>
+            </div>
           </div>
           <div id="scopeStage" class="scope-stage">
             <canvas id="scopeCanvas" class="scope-canvas" width="840" height="300" aria-label="实时波形"></canvas>
@@ -231,12 +266,145 @@
           <p class="scope-connection-hint">
             本机使用保持 ws://127.0.0.1:8765；公网桥应填写 wss:// 地址和访问密钥。使用前请手动运行 start-scope-bridge.cmd。
           </p>
+          <section id="scopeAcquisition" class="scope-settings" aria-labelledby="scopeAcquisitionTitle">
+            <div class="scope-settings-heading"><h3 id="scopeAcquisitionTitle">示波器采集控制</h3></div>
+            <div class="scope-timebase-row">
+              <label for="scopeAcquisitionPoints">后续采集点数（每通道）</label>
+              <select id="scopeAcquisitionPoints">
+                <option value="10000" selected>1 万点（默认，脉冲有无测试）</option>
+                <option value="100000">10 万点（较多波形细节）</option>
+                <option value="1000000">100 万点（精细波形）</option>
+                <option value="preserve">保持仪器设置</option>
+              </select>
+            </div>
+            <div class="button-row scope-acquisition-actions">
+              <button id="scopeRunStopBtn" type="button" class="primary">运行 / 暂停（Run/Stop）</button>
+              <button id="scopeSingleBtn" type="button">单次触发（Single）</button>
+              <button id="scopeAcquisitionReadBtn" type="button">读取采集状态</button>
+            </div>
+            <p class="scope-settings-note">Run/Stop 按仪器当前状态切换；Single 等待一次触发后停止，不会强制触发。状态为点击时回读。</p>
+            <p class="scope-settings-note">点数在本页启动新采集或 Single 前写入并回读；切换选项不会立即操作仪器。暂停和保存保留当前记录的全部原始点。1 万点适合当前约 120 ns 主脉冲的有无判断，不适合精确测宽或数纳秒尖峰；改变时基或脉冲变窄后需重新确认。</p>
+            <p id="scopeAcquisitionStatus" class="scope-settings-status idle" role="status" aria-live="polite">采集状态尚未读取。</p>
+          </section>
+          <section id="scopeSettings" class="scope-settings" aria-labelledby="scopeSettingsTitle">
+            <div class="scope-settings-heading">
+              <h3 id="scopeSettingsTitle">示波器量程与偏移</h3>
+              <button id="scopeSettingsReadBtn" type="button">读取全部设置</button>
+            </div>
+            <p class="scope-settings-note">CH1–CH4 的垂直量程与偏移独立；主时基由所有通道共用，无法按通道分别设置。</p>
+            <div class="scope-settings-table-wrap">
+              <table class="scope-settings-table">
+                <thead>
+                  <tr><th scope="col">通道</th><th scope="col">垂直量程（每格）</th><th scope="col">垂直偏移（可正可负）</th><th scope="col">操作</th></tr>
+                </thead>
+                <tbody id="scopeChannelSettings"></tbody>
+              </table>
+            </div>
+            <div class="scope-timebase-row">
+              <label for="scopeTimebase">主时基（所有通道，时间/格）</label>
+              <div class="scope-setting-value">
+                <input id="scopeTimebase" type="number" min="0" step="any" inputmode="decimal" placeholder="先读取">
+                <select id="scopeTimebaseUnit" aria-label="Timebase unit">
+                  <option value="1e-9">ns/div</option><option value="1e-6">µs/div</option>
+                  <option value="1e-3" selected>ms/div</option><option value="1">s/div</option>
+                </select>
+              </div>
+              <button id="scopeTimebaseApplyBtn" type="button">应用主时基</button>
+            </div>
+            <p class="scope-settings-note">偏移单位为电压，0 为零偏移，正负方向与仪器面板一致。仅点击应用才会写入，并回读实际值；可设置范围取决于探头倍率和输入阻抗。</p>
+            <p id="scopeSettingsStatus" class="scope-settings-status idle" role="status" aria-live="polite">CH2–CH4 已填入固定默认值，尚未写入仪器。点击应用通道才会生效；读取全部设置会显示仪器实际值。</p>
+          </section>
+          <section id="scopeCapture" class="scope-settings" aria-labelledby="scopeCaptureTitle">
+            <div class="scope-settings-heading"><h3 id="scopeCaptureTitle">阈值测试记录</h3></div>
+            <div class="scope-capture-fields">
+              <label>测试阈值 / 码值<input id="scopeCaptureThreshold" type="text" maxlength="80" placeholder="必填，例如 32mV 或 0x04" autocomplete="off"></label>
+              <label>测试次数 x<input id="scopeCaptureTrial" type="number" min="1" step="1" max="999999" placeholder="留空自动编号" autocomplete="off"></label>
+            </div>
+            <div class="button-row scope-capture-actions">
+              <button id="scopeCaptureDefaultBtn" type="button">使用默认 runs 文件夹</button>
+              <button id="scopeCaptureFolderBtn" type="button">选择其他保存文件夹</button>
+              <button id="scopeCaptureSaveBtn" type="button" class="primary">暂停并保存当前数据</button>
+            </div>
+            <p id="scopeCaptureFolder" class="scope-settings-note">默认保存文件夹（数据桥所在电脑）：D:\时维\ASC-Web-Console\runs</p>
+            <p class="scope-settings-note">运行中会先暂停；已暂停也可直接保存，无需先连接 BLE 或实时画面。保存已开启模拟通道的完整采集内存数据 CSV、截图和测试信息，保存后保持暂停。数据量大时会分块写入并显示进度，请勿操作示波器或关闭页面。次数留空按同阈值最大编号加一；已有记录不会覆盖。阈值仅用于命名。</p>
+            <p class="scope-settings-note">每次暂停后回读信号发生器 CH1、CH2 的实际配置，写入同一 JSON 测试记录；读取失败会记录原因并提示，示波器数据仍保存。</p>
+            <p id="scopeCaptureStatus" class="scope-settings-status idle" role="status" aria-live="polite">填写阈值后保存；阈值与次数均无默认值。</p>
+          </section>
           <div class="instrument-notice">
             <strong>RIGOL MHO 5054 · 192.168.110.10</strong>
-            <span>默认直接播放示波器 H.264 实时画面；截图模式仅用于兼容排查。MAC 仅用于核对，连接使用 IP。</span>
+            <span>默认播放 H.264 实时画面。画面停更时尝试截图回退并恢复视频连接；状态区分画面更新与仅连接打开。MAC 仅用于核对，连接使用 IP。</span>
           </div>
         </section>
       </div>
+    </section>
+
+    <section class="panel channel-control-panel">
+      <div class="panel-head">
+        <h2>ASC 四通道寄存器配置</h2>
+      </div>
+      <p class="channel-control-description">
+        CH0 至 CH3 使用相同的使能、PGA、阈值和特征提取位域；每个通道独立计算、掩码写入、回读反解和导出结果。
+      </p>
+      <div id="channelControlList" class="channel-control-list"></div>
+      <template id="channelControlTemplate">
+        <details class="channel-control-block">
+          <summary class="channel-block-summary">
+            <strong data-channel-title>CH0</strong>
+            <code data-channel-addresses>CTRL 0x0E · FEAT 0x10 · WORK 0x12 · WAIT 0x14</code>
+          </summary>
+          <div class="channel-block-content">
+            <div class="channel-actions sample-actions">
+              <button data-channel-id="ReadBtn" class="primary">读取并反解</button>
+              <button data-channel-id="WriteBtn">写入并回读校验</button>
+              <button data-channel-id="ExportBtn">导出 CSV</button>
+              <button data-channel-id="ClearBtn">清空结果</button>
+            </div>
+            <div class="channel-config-grid">
+              <label class="toggle"><span>CH_EN（bit 0）</span><input data-channel-id="Enable" type="checkbox" checked></label>
+              <label>PGA_GAIN（bits 5:2）
+                <select data-channel-id="PgaGain">
+                  <option value="0">0x0：0.5x</option><option value="1">0x1：0.667x</option>
+                  <option value="2">0x2：0.8x</option><option value="3" selected>0x3：1x（默认）</option>
+                  <option value="4">0x4：1.333x</option><option value="5">0x5：2x</option>
+                  <option value="6">0x6：2.667x</option><option value="7">0x7：4x</option>
+                  <option value="8">0x8：0.25x（低噪声档）</option><option value="9">0x9：0.333x（低噪声档）</option>
+                  <option value="10">0xA：0.4x（低噪声档）</option><option value="11">0xB：0.5x（低噪声档）</option>
+                  <option value="12">0xC：0.667x（低噪声档）</option><option value="13">0xD：1x（低噪声档）</option>
+                  <option value="14">0xE：1.333x（低噪声档）</option><option value="15">0xF：2x（低噪声档）</option>
+                </select>
+              </label>
+              <label>阈值电压 VTH（mV，bits 15:8）<input data-channel-id="VthMv" type="number" min="8" max="2048" step="8" value="8"></label>
+              <label>特征模式（FEAT_SEL，bit 0）
+                <select data-channel-id="FeatSel"><option value="0" selected>脉冲时间戳</option><option value="1">窗口内周期均值</option></select>
+              </label>
+              <label class="toggle"><span>均值触发（AVG_TRG_EN，bit 1）</span><input data-channel-id="AvgTriggerEnable" type="checkbox"></label>
+              <label>均值触发边沿（AVG_TRG_HA，bits 3:2）
+                <select data-channel-id="AvgTriggerEdge"><option value="0" selected>上升沿</option><option value="1">下降沿</option><option value="2">上升沿或下降沿</option></select>
+              </label>
+              <label>工作窗口（bits 11:0）<input data-channel-id="WorkWindow" type="number" min="0" max="4095" step="1" value="0"></label>
+              <label>等待窗口（bits 11:0）<input data-channel-id="WaitWindow" type="number" min="0" max="4095" step="1" value="0"></label>
+            </div>
+            <div class="channel-write-options">
+              <label class="toggle compact-toggle"><span>读写前打开 ASC 外部电源</span><input data-channel-id="PowerOn" type="checkbox" checked></label>
+              <label class="toggle compact-toggle"><span>确认写入当前通道可写位</span><input data-channel-id="WriteConfirm" type="checkbox"></label>
+            </div>
+            <p data-channel-id="DecodeWarning" class="channel-decode-warning"></p>
+            <div class="table-wrap">
+              <table class="test-table channel-preview-table">
+                <thead><tr><th>寄存器</th><th>地址</th><th>可写掩码</th><th>计算值</th><th>位域计算</th></tr></thead>
+                <tbody data-channel-id="PreviewRows"></tbody>
+              </table>
+            </div>
+            <div data-channel-id="Summary" class="channel-summary idle">调整控件后会实时显示计算寄存器值；写入前需要勾选确认。</div>
+            <div class="table-wrap">
+              <table class="test-table">
+                <thead><tr><th>步骤</th><th>寄存器</th><th>地址</th><th>掩码</th><th>期望值</th><th>实际值</th><th>结果</th><th>说明</th></tr></thead>
+                <tbody data-channel-id="ResultRows"></tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+      </template>
     </section>
 
     <section class="grid">
@@ -444,75 +612,6 @@
             <tbody id="sivyTestRows"></tbody>
           </table>
         </div>
-      </section>
-
-      <section class="panel channel-control-panel">
-        <div class="panel-head">
-          <h2>ASC 四通道寄存器配置</h2>
-        </div>
-        <p class="channel-control-description">
-          CH0 至 CH3 使用相同的使能、PGA、阈值和特征提取位域；每个通道独立计算、掩码写入、回读反解和导出结果。
-        </p>
-        <div id="channelControlList" class="channel-control-list"></div>
-        <template id="channelControlTemplate">
-          <details class="channel-control-block">
-            <summary class="channel-block-summary">
-              <strong data-channel-title>CH0</strong>
-              <code data-channel-addresses>CTRL 0x0E · FEAT 0x10 · WORK 0x12 · WAIT 0x14</code>
-            </summary>
-            <div class="channel-block-content">
-              <div class="channel-actions sample-actions">
-                <button data-channel-id="ReadBtn" class="primary">读取并反解</button>
-                <button data-channel-id="WriteBtn">写入并回读校验</button>
-                <button data-channel-id="ExportBtn">导出 CSV</button>
-                <button data-channel-id="ClearBtn">清空结果</button>
-              </div>
-              <div class="channel-config-grid">
-                <label class="toggle"><span>CH_EN（bit 0）</span><input data-channel-id="Enable" type="checkbox" checked></label>
-                <label>PGA_GAIN（bits 5:2）
-                  <select data-channel-id="PgaGain">
-                    <option value="0">0x0：0.5x</option><option value="1">0x1：0.667x</option>
-                    <option value="2">0x2：0.8x</option><option value="3" selected>0x3：1x（默认）</option>
-                    <option value="4">0x4：1.333x</option><option value="5">0x5：2x</option>
-                    <option value="6">0x6：2.667x</option><option value="7">0x7：4x</option>
-                    <option value="8">0x8：0.25x（低噪声档）</option><option value="9">0x9：0.333x（低噪声档）</option>
-                    <option value="10">0xA：0.4x（低噪声档）</option><option value="11">0xB：0.5x（低噪声档）</option>
-                    <option value="12">0xC：0.667x（低噪声档）</option><option value="13">0xD：1x（低噪声档）</option>
-                    <option value="14">0xE：1.333x（低噪声档）</option><option value="15">0xF：2x（低噪声档）</option>
-                  </select>
-                </label>
-                <label>阈值电压 VTH（mV，bits 15:8）<input data-channel-id="VthMv" type="number" min="8" max="2048" step="8" value="8"></label>
-                <label>特征模式（FEAT_SEL，bit 0）
-                  <select data-channel-id="FeatSel"><option value="0" selected>脉冲时间戳</option><option value="1">窗口内周期均值</option></select>
-                </label>
-                <label class="toggle"><span>均值触发（AVG_TRG_EN，bit 1）</span><input data-channel-id="AvgTriggerEnable" type="checkbox"></label>
-                <label>均值触发边沿（AVG_TRG_HA，bits 3:2）
-                  <select data-channel-id="AvgTriggerEdge"><option value="0" selected>上升沿</option><option value="1">下降沿</option><option value="2">上升沿或下降沿</option></select>
-                </label>
-                <label>工作窗口（bits 11:0）<input data-channel-id="WorkWindow" type="number" min="0" max="4095" step="1" value="0"></label>
-                <label>等待窗口（bits 11:0）<input data-channel-id="WaitWindow" type="number" min="0" max="4095" step="1" value="0"></label>
-              </div>
-              <div class="channel-write-options">
-                <label class="toggle compact-toggle"><span>读写前打开 ASC 外部电源</span><input data-channel-id="PowerOn" type="checkbox" checked></label>
-                <label class="toggle compact-toggle"><span>确认写入当前通道可写位</span><input data-channel-id="WriteConfirm" type="checkbox"></label>
-              </div>
-              <p data-channel-id="DecodeWarning" class="channel-decode-warning"></p>
-              <div class="table-wrap">
-                <table class="test-table channel-preview-table">
-                  <thead><tr><th>寄存器</th><th>地址</th><th>可写掩码</th><th>计算值</th><th>位域计算</th></tr></thead>
-                  <tbody data-channel-id="PreviewRows"></tbody>
-                </table>
-              </div>
-              <div data-channel-id="Summary" class="channel-summary idle">调整控件后会实时显示计算寄存器值；写入前需要勾选确认。</div>
-              <div class="table-wrap">
-                <table class="test-table">
-                  <thead><tr><th>步骤</th><th>寄存器</th><th>地址</th><th>掩码</th><th>期望值</th><th>实际值</th><th>结果</th><th>说明</th></tr></thead>
-                  <tbody data-channel-id="ResultRows"></tbody>
-                </table>
-              </div>
-            </div>
-          </details>
-        </template>
       </section>
 
       <section class="panel frequency-control-panel">
@@ -770,6 +869,6 @@
     </section>
   </main>
 
-  <script src="./app.js?v=20261105-rigol-secure-manual"></script>
+  <script src="./app.js?v=20261117-capture-10k"></script>
 </body>
 </html>

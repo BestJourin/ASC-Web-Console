@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local WebSocket bridge for RIGOL MHO/DHO5000 oscilloscope screenshots."""
+"""Local WebSocket bridge for RIGOL video, screenshots, and SCPI controls."""
 
 from __future__ import annotations
 
@@ -10,23 +10,34 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
+import re
 import os
 import socket
 import ssl
 import struct
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import ParseResult, parse_qs, urlsplit
 
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+BRIDGE_BUILD = "20261117-capture-10k"
 DEFAULT_SCOPE_IP = "192.168.110.10"
 DEFAULT_SCOPE_PORT = 5025
 DEFAULT_GENERATOR_PORT = 5555
 DEFAULT_VIDEO_PORT = 9001
 DEFAULT_BRIDGE_PORT = 8765
 DEFAULT_INTERVAL_MS = 1000
+CAPTURE_CHUNK_POINTS = 10000
+CAPTURE_CHUNK_ATTEMPTS = 3
+MAX_CAPTURE_POINTS = 500000000
+DEFAULT_RUNS_DIRECTORY = Path(__file__).resolve().parent / "runs"
 
 
 def recv_exact(stream: object, length: int) -> bytes:
@@ -82,8 +93,16 @@ class RigolScope:
         self.port = port
         self.timeout_s = timeout_s
 
+    @staticmethod
+    def prepare_transfer(connection) -> None:
+        # Screenshots and ASCII blocks exceed Windows' default 64 KiB receive
+        # buffer. Give the instrument ample receive-window space up front.
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
     def capture_image(self) -> bytes:
         with socket.create_connection((self.ip, self.port), timeout=self.timeout_s) as connection:
+            self.prepare_transfer(connection)
             connection.settimeout(self.timeout_s)
             connection.sendall(b":DISPlay:DATA? JPG\n")
             image = read_tmc_block(connection)
@@ -91,27 +110,492 @@ class RigolScope:
             raise ValueError("The oscilloscope response is not a JPEG screenshot")
         return image
 
+    def capture_stopped(self, emit=None, generator_reader=None) -> dict:
+        """Stream every stored analog sample without restarting acquisition."""
+        # Deep records can take minutes or hours. Bound each I/O and the overall
+        # operation, while keeping memory proportional to one transfer chunk.
+        deadline = time.monotonic() + 24 * 60 * 60
+        emit = emit or (lambda _event: None)
+        warnings = []
+        last_command = 'connecting to oscilloscope'
+        transport_failed = False
+        with ExitStack() as resources:
+            connection = resources.enter_context(socket.create_connection((self.ip, self.port), timeout=self.timeout_s))
+            self.prepare_transfer(connection)
+            def timeout() -> None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Scope capture timed out; the scope may remain stopped")
+                connection.settimeout(min(30.0, remaining))
+
+            with connection.makefile("rb") as reader:
+                def send(command: str) -> None:
+                    nonlocal last_command
+                    last_command = command
+                    timeout()
+                    connection.sendall(f"{command}\n".encode("ascii"))
+
+                def response(max_bytes: int = 4 * 1024 * 1024) -> bytes:
+                    for _ in range(4):
+                        timeout()
+                        first = read_exact(reader, 1)
+                        if first in (b"\r", b"\n"):
+                            continue
+                        if first == b"#":
+                            width = read_exact(reader, 1)
+                            if width not in b"123456789":
+                                raise ValueError("Invalid capture TMC header")
+                            length_text = read_exact(reader, int(width))
+                            if not length_text.isdigit() or not 1 <= int(length_text) <= max_bytes:
+                                raise ValueError("Invalid capture payload length")
+                            payload = bytearray()
+                            while len(payload) < int(length_text):
+                                timeout()
+                                part = reader.read1(min(65536, int(length_text) - len(payload)))
+                                if not part:
+                                    raise ConnectionError("Incomplete capture block")
+                                payload.extend(part)
+                            ending = read_exact(reader, 1)
+                            if ending == b"\r":
+                                ending = read_exact(reader, 1)
+                            if ending != b"\n":
+                                raise ValueError("Invalid capture response terminator")
+                            return bytes(payload)
+                        line = first + reader.readline(max_bytes)
+                        if len(line) > max_bytes or not line.endswith(b"\n"):
+                            raise ValueError("Capture response is too large or incomplete")
+                        return line.strip()
+                    raise ValueError("Empty scope capture response")
+
+                def query(command: str) -> str:
+                    nonlocal transport_failed
+                    send(command)
+                    try:
+                        return response(65536).decode("ascii").strip()
+                    except (OSError, EOFError) as error:
+                        transport_failed = True
+                        raise ConnectionError(f"SCPI response failed at {command}: {str(error) or error.__class__.__name__}") from error
+
+                identity = query("*IDN?")
+                identity_parts = identity.upper().split(",")
+                if len(identity_parts) < 2 or "RIGOL" not in identity_parts[0] or identity_parts[1].replace(" ", "") != "MHO5054":
+                    raise ValueError(f"Expected RIGOL MHO5054, received: {identity}")
+                initial_status = query(":TRIGger:STATus?").upper()
+                if initial_status not in ("TD", "WAIT", "RUN", "AUTO", "STOP"):
+                    raise ValueError(f"Invalid scope trigger status: {initial_status}")
+                was_stopped = initial_status == "STOP"
+                if not was_stopped:
+                    send(":STOP")
+                    if query("*OPC?") != "1":
+                        raise RuntimeError("Scope did not confirm stop completion")
+                for _ in range(20):
+                    if query(":TRIGger:STATus?").upper() == "STOP":
+                        break
+                    time.sleep(0.05)
+                else:
+                    raise RuntimeError("Scope is not stopped; waveform export aborted")
+                captured_at = time.time()
+                generator_snapshot = generator_reader() if generator_reader is not None else None
+                if generator_snapshot is not None and generator_snapshot["status"] != "ok":
+                    warnings.append(f"Generator configuration readback failed: {generator_snapshot['error']}")
+                enabled = []
+                for channel in range(1, 5):
+                    displayed = query(f":CHANnel{channel}:DISPlay?").upper()
+                    if displayed in ("1", "ON"):
+                        enabled.append(channel)
+                    elif displayed not in ("0", "OFF"):
+                        raise ValueError(f"Invalid CH{channel} display state: {displayed}")
+                if not enabled:
+                    raise ValueError("No analog channels are enabled; enable a scope channel before saving")
+                depth_value = float(query(":ACQuire:MDEPth?"))
+                if not math.isfinite(depth_value) or not depth_value.is_integer() or not 1 <= depth_value <= MAX_CAPTURE_POINTS:
+                    raise ValueError("Cannot determine the full acquired memory depth; export aborted")
+                memory_depth = int(depth_value)
+                sample_rate = self.setting_number(float(query(":ACQuire:SRATe?")), "Sample rate", positive=True)
+                acquisition_type = query(":ACQuire:TYPE?")
+                timebase = self.setting_number(float(query(":TIMebase:MAIN:SCALe?")), "Timebase", positive=True)
+                # A display request occasionally stalls on this firmware. Keep
+                # its binary response on a separate short-lived connection so a
+                # timed-out screenshot cannot poison the waveform reader.
+                for attempt in range(3):
+                    try:
+                        screenshot = self.capture_image()
+                        break
+                    except (OSError, ValueError, EOFError) as error:
+                        if attempt == 2:
+                            raise ConnectionError(f"SCPI screenshot failed at :DISPlay:DATA? JPG after 3 fresh connections: {str(error) or error.__class__.__name__}") from error
+                        logging.warning('Scope screenshot attempt %d/3 failed: %s; retrying on a fresh connection', attempt + 1, error)
+                        time.sleep(0.1)
+                previous = {}
+                for field in ("SOURce", "MODE", "FORMat", "STARt", "STOP", "POINts"):
+                    previous[field] = query(f":WAVeform:{field}?")
+                channels = []
+                capture = {
+                    "identity": identity, "ip": self.ip, "capturedAt": captured_at,
+                    "wasStopped": was_stopped, "triggerStatusBefore": initial_status,
+                    "timebaseSeconds": timebase, "mode": "raw", "memoryDepth": memory_depth,
+                    "sampleRate": sample_rate, "acquisitionType": acquisition_type,
+                    "enabledChannels": enabled, "channels": channels, "warnings": warnings,
+                    "dataFormat": "SCPI RAW ASCII voltages", "chunkPoints": CAPTURE_CHUNK_POINTS,
+                }
+                if generator_snapshot is not None:
+                    capture["generator"] = generator_snapshot
+                try:
+                    send(f":WAVeform:SOURce CHANnel{enabled[0]}")
+                    # MHO5054 retains the former RAW window after memory depth
+                    # is reduced, and silently ignores START/STOP outside the
+                    # new record. Reset only the readout mode, never acquisition.
+                    send(":WAVeform:MODE NORM")
+                    send(":WAVeform:MODE RAW")
+                    send(":WAVeform:FORMat ASCii")
+                    if query(":WAVeform:MODE?").upper() != "RAW" or query(":WAVeform:FORMat?").upper() not in ("ASC", "ASCII"):
+                        raise ValueError("Scope did not accept RAW ASCII memory export")
+                    emit({"state": "capture-start", "capture": {**capture, "screenshotJpeg": base64.b64encode(screenshot).decode("ascii")}})
+                    for channel in enabled:
+                        send(f":WAVeform:SOURce CHANnel{channel}")
+                        send(":WAVeform:STARt 1")
+                        send(f":WAVeform:POINts {memory_depth}")
+                        send(f":WAVeform:STOP {memory_depth}")
+                        if float(query(":WAVeform:POINts?")) != memory_depth:
+                            raise ValueError(f"CH{channel} did not accept the full memory point count; no truncated export allowed")
+                        text = query(":WAVeform:PREamble?")
+                        preamble = [float(value) for value in text.split(",")]
+                        if len(preamble) != 10 or not all(math.isfinite(value) for value in preamble):
+                            raise ValueError(f"Invalid CH{channel} waveform preamble")
+                        if preamble[0] != 2 or preamble[1] != 2 or preamble[2] != memory_depth or preamble[4] <= 0:
+                            raise ValueError(f"CH{channel} RAW preamble does not cover the full memory; export aborted")
+                        info = {
+                            "channel": channel, "points": memory_depth, "preamble": preamble,
+                            "xIncrement": preamble[4], "xOrigin": preamble[5], "xReference": preamble[6],
+                            "scaleVolts": self.setting_number(float(query(f":CHANnel{channel}:SCALe?")), "Scale", positive=True),
+                            "offsetVolts": self.setting_number(float(query(f":CHANnel{channel}:OFFSet?")), "Offset"),
+                        }
+                        emit({"state": "capture-channel", "channel": info})
+                        for start in range(1, memory_depth + 1, CAPTURE_CHUNK_POINTS):
+                            stop = min(start + CAPTURE_CHUNK_POINTS - 1, memory_depth)
+                            expected_points = stop - start + 1
+                            for attempt in range(CAPTURE_CHUNK_ATTEMPTS):
+                                if query(":TRIGger:STATus?").upper() != "STOP":
+                                    raise RuntimeError("Scope resumed during export; data consistency cannot be confirmed")
+                                # Firmware can report a newly set range before its data
+                                # buffer is ready. Synchronize and verify the point count
+                                # too; never emit a short block or fill missing samples.
+                                if start == 1:
+                                    send(":WAVeform:STARt 1")
+                                send(f":WAVeform:STOP {stop}")
+                                send(f":WAVeform:STARt {start}")
+                                if query("*OPC?") != "1":
+                                    raise RuntimeError(f"CH{channel} waveform range operation did not complete")
+                                actual_start = float(query(":WAVeform:STARt?"))
+                                actual_stop = float(query(":WAVeform:STOP?"))
+                                if actual_start != start or actual_stop != stop:
+                                    raise ValueError(f"CH{channel} did not accept the requested memory range {start}-{stop}; read back {actual_start:g}-{actual_stop:g}")
+                                ready_points = float(query(":WAVeform:POINts?"))
+                                if ready_points != expected_points:
+                                    detail = f"CH{channel} memory chunk {start}-{stop}: expected {expected_points} points, range readback {ready_points}"
+                                else:
+                                    send(":WAVeform:DATA?")
+                                    try:
+                                        samples_text = response(2 * 1024 * 1024).decode("ascii").strip().rstrip(",")
+                                    except (OSError, EOFError) as error:
+                                        # Discard the poisoned socket and resume only the
+                                        # uncommitted range, after checking the stopped
+                                        # record's identity and acquisition metadata.
+                                        transport_failed = True
+                                        if attempt + 1 == CAPTURE_CHUNK_ATTEMPTS:
+                                            raise ConnectionError(f"SCPI waveform read failed at CH{channel} points {start}-{stop} after {CAPTURE_CHUNK_ATTEMPTS} attempts: {str(error) or error.__class__.__name__}") from error
+                                        try:
+                                            reader.close()
+                                        finally:
+                                            connection.close()
+                                        connection = resources.enter_context(socket.create_connection((self.ip, self.port), timeout=self.timeout_s))
+                                        self.prepare_transfer(connection)
+                                        reader = resources.enter_context(connection.makefile("rb"))
+                                        transport_failed = False
+                                        if (query("*IDN?") != identity or query(":TRIGger:STATus?").upper() != "STOP"
+                                                or float(query(":ACQuire:MDEPth?")) != memory_depth
+                                                or float(query(":ACQuire:SRATe?")) != sample_rate
+                                                or query(":ACQuire:TYPE?") != acquisition_type
+                                                or float(query(":TIMebase:MAIN:SCALe?")) != timebase):
+                                            raise RuntimeError("Stopped acquisition changed while reconnecting; export aborted")
+                                        send(f":WAVeform:SOURce CHANnel{channel}")
+                                        send(":WAVeform:MODE NORM")
+                                        send(":WAVeform:MODE RAW")
+                                        send(":WAVeform:FORMat ASCii")
+                                        send(":WAVeform:STARt 1")
+                                        send(f":WAVeform:POINts {memory_depth}")
+                                        send(f":WAVeform:STOP {memory_depth}")
+                                        if (query("*OPC?") != "1"
+                                                or query(":WAVeform:MODE?").upper() != "RAW"
+                                                or query(":WAVeform:FORMat?").upper() not in ("ASC", "ASCII")
+                                                or [float(v) for v in query(":WAVeform:PREamble?").split(",")] != preamble
+                                                or float(query(f":CHANnel{channel}:SCALe?")) != info["scaleVolts"]
+                                                or float(query(f":CHANnel{channel}:OFFSet?")) != info["offsetVolts"]):
+                                            raise RuntimeError("Waveform metadata changed while reconnecting; export aborted")
+                                        capture.setdefault("transportReconnects", []).append({"channel": channel, "start": start, "stop": stop, "attempt": attempt + 2})
+                                        logging.warning('Reconnected SCPI after waveform read failure at CH%d %d-%d; retrying the uncommitted range', channel, start, stop)
+                                        continue
+                                    samples = [value.strip() for value in samples_text.split(",")]
+                                    if len(samples) == expected_points and all(math.isfinite(float(value)) for value in samples):
+                                        break
+                                    detail = f"CH{channel} memory chunk {start}-{stop} is incomplete or invalid: expected {expected_points} points, received {len(samples)}"
+                                if attempt + 1 == CAPTURE_CHUNK_ATTEMPTS:
+                                    raise ValueError(f"{detail}; failed after {CAPTURE_CHUNK_ATTEMPTS} attempts")
+                                # Only a completely framed response may be retried. The
+                                # same stopped range is read again, before any disk write.
+                                time.sleep(0.05 * (attempt + 1))
+                                if (query(":WAVeform:SOURce?").upper() not in (f"CHAN{channel}", f"CHANNEL{channel}")
+                                        or query(":WAVeform:MODE?").upper() != "RAW"
+                                        or query(":WAVeform:FORMat?").upper() not in ("ASC", "ASCII")):
+                                    raise RuntimeError("Waveform source/mode changed during export; data consistency cannot be confirmed")
+                                logging.warning('%s; retrying the same stopped range (%d/%d)', detail, attempt + 2, CAPTURE_CHUNK_ATTEMPTS)
+                            # Retain the instrument's ASCII voltage text without re-rounding.
+                            csv = "".join(
+                                f"{((index - preamble[6]) * preamble[4] + preamble[5]):.17g},{voltage}\r\n"
+                                for index, voltage in enumerate(samples, start - 1)
+                            )
+                            emit({"state": "capture-chunk", "channel": channel, "start": start, "points": len(samples), "csv": csv})
+                        channels.append(info)
+                finally:
+                    valid = {
+                        "SOURce": r"(?:CHAN(?:NEL)?[1-8]|MATH[1-4]|D(?:[0-9]|1[0-5]))",
+                        "MODE": r"(?:NORM(?:AL)?|MAX(?:IMUM)?|RAW)",
+                        "FORMat": r"(?:BYTE|WORD|ASC(?:II)?)",
+                        "STARt": r"[0-9]+", "STOP": r"[0-9]+", "POINts": r"[0-9]+",
+                    }
+                    try:
+                        if transport_failed:
+                            raise RuntimeError("SCPI transport failed; readout settings were not restored on the unusable connection")
+                        # Leave the large RAW range before restoring a screen-mode
+                        # source (MATH cannot be selected while RAW remains active).
+                        send(":WAVeform:STARt 1")
+                        send(":WAVeform:STOP 1")
+                        for field in ("MODE", "SOURce", "FORMat", "POINts", "STOP", "STARt"):
+                            value = previous[field]
+                            if not re.fullmatch(valid[field], value, re.IGNORECASE):
+                                raise ValueError(f"Invalid previous waveform {field}")
+                            send(f":WAVeform:{field} {value}")
+                        if query("*OPC?") != "1":
+                            raise RuntimeError("Waveform readout restore not confirmed")
+                    except (OSError, ValueError, RuntimeError) as error:
+                        warnings.append(f"Could not fully restore waveform readout settings: {error}")
+                if query(":TRIGger:STATus?").upper() != "STOP":
+                    raise RuntimeError("Scope resumed during export; data consistency cannot be confirmed")
+                return capture
+
+    @staticmethod
+    def channel_number(value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value not in (1, 2, 3, 4):
+            raise ValueError("Scope channel must be an integer from 1 to 4")
+        return value
+
+    @staticmethod
+    def setting_number(value: object, name: str, positive: bool = False) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{name} must be a finite number")
+        try:
+            number = float(value)
+        except OverflowError as error:
+            raise ValueError(f"{name} must be a finite number") from error
+        if not math.isfinite(number) or (positive and number <= 0):
+            raise ValueError(f"{name} must be finite{' and greater than zero' if positive else ''}")
+        return number
+
+    def acquisition(self, command: dict) -> dict:
+        """Mirror the front-panel keys and report a fresh trigger-status sample."""
+        action = command.get("type")
+        if action not in ("acquisition-read", "run-stop", "single", "stop"):
+            raise ValueError(f"Unsupported acquisition action: {action}")
+        depth = command.get("memoryDepth")
+        if depth is not None and (type(depth) is not int or depth not in (10000, 100000, 1000000)):
+            raise ValueError("Acquisition memory depth must be 10000, 100000, or 1000000 points")
+        deadline = time.monotonic() + 10
+        with socket.create_connection((self.ip, self.port), timeout=self.timeout_s) as connection:
+            with connection.makefile("rb") as reader:
+                def send(text):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Scope acquisition control timed out; read status before retrying")
+                    connection.settimeout(min(self.timeout_s, remaining))
+                    connection.sendall(f"{text}\n".encode("ascii"))
+
+                def query(text):
+                    send(text)
+                    for _ in range(4):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("Scope acquisition control timed out")
+                        connection.settimeout(min(self.timeout_s, remaining))
+                        response = reader.readline(65537)
+                        if not response or len(response) > 65536 or not response.endswith(b"\n"):
+                            raise ValueError("Invalid scope acquisition response")
+                        value = response.decode("ascii").strip()
+                        if value:
+                            return value
+                    raise ValueError("Empty scope acquisition response")
+
+                def status():
+                    value = query(":TRIGger:STATus?").upper()
+                    if value not in ("TD", "WAIT", "RUN", "AUTO", "STOP"):
+                        raise ValueError(f"Invalid scope trigger status: {value}")
+                    return value
+
+                identity = query("*IDN?")
+                parts = identity.upper().split(",")
+                if len(parts) < 2 or "RIGOL" not in parts[0] or parts[1].replace(" ", "") != "MHO5054":
+                    raise ValueError(f"Expected RIGOL MHO5054, received: {identity}")
+                before = status()
+                sent = None
+                if action == "run-stop":
+                    sent = ":RUN" if before == "STOP" else ":STOP"
+                elif action == "single":
+                    sent = ":SINGle"
+                elif action == "stop":
+                    sent = ":STOP"
+                applied_depth = None
+                if sent in (":RUN", ":SINGle") and depth is not None:
+                    # Set depth only before an explicitly requested new acquisition.
+                    # Saving/pausing an existing record must never resize its memory.
+                    send(f":ACQuire:MDEPth {depth}")
+                    if query("*OPC?") != "1":
+                        raise RuntimeError("Scope memory-depth operation did not complete; acquisition was not started")
+                    actual_depth = float(query(":ACQuire:MDEPth?"))
+                    if not math.isfinite(actual_depth) or actual_depth != depth:
+                        raise RuntimeError(f"Scope memory-depth readback mismatch: requested {depth}, received {actual_depth}; acquisition was not started")
+                    applied_depth = depth
+                if sent:
+                    send(sent)
+                    # *OPC? may wait for a Single trigger: only poll status here.
+                    # A STOP immediately after Single is valid (a fast trigger).
+                    after = status()
+                    if action in ("run-stop", "stop"):
+                        for _ in range(19):
+                            if (after == "STOP") == (sent == ":STOP"):
+                                break
+                            time.sleep(0.05)
+                            after = status()
+                        if (after == "STOP") != (sent == ":STOP"):
+                            raise RuntimeError(f"Scope did not confirm {sent}; read current acquisition status")
+                    if action == "single" and query(":TRIGger:SWEep?").upper() not in ("SING", "SINGLE"):
+                        raise RuntimeError("Scope did not accept Single trigger mode")
+                else:
+                    after = before
+                return {"acquisition": {"identity": identity, "triggerStatusBefore": before,
+                                        "triggerStatus": after, "command": sent,
+                                        "memoryDepth": applied_depth,
+                                        "sampledAt": time.time()}, "mismatches": []}
+
+    def configure(self, command: dict) -> dict:
+        """Read or explicitly change display settings, independently of video."""
+        action = command.get("type")
+        writes = []
+        expected = {}
+        channel = command.get("channel")
+        if channel is not None:
+            channel = self.channel_number(channel)
+        if action == "apply":
+            channel = self.channel_number(channel)
+            scale = self.setting_number(command.get("scaleVolts"), "Vertical scale", positive=True)
+            offset = self.setting_number(command.get("offsetVolts"), "Vertical offset")
+            writes = [
+                f":CHANnel{channel}:SCALe {scale:.12g}",
+                f":CHANnel{channel}:OFFSet {offset:.12g}",
+            ]
+            expected = {"scaleVolts": scale, "offsetVolts": offset}
+        elif action == "timebase":
+            scale = self.setting_number(command.get("timebaseSeconds"), "Timebase", positive=True)
+            writes = [f":TIMebase:MAIN:SCALe {scale:.12g}"]
+            expected = {"timebaseSeconds": scale}
+        elif action != "read":
+            raise ValueError(f"Unsupported scope action: {action}")
+
+        deadline = time.monotonic() + 12
+        with socket.create_connection((self.ip, self.port), timeout=self.timeout_s) as connection:
+            def check_timeout() -> None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Oscilloscope settings operation timed out")
+                connection.settimeout(min(self.timeout_s, remaining))
+
+            check_timeout()
+            with connection.makefile("rb") as reader:
+                def query(text: str) -> str:
+                    check_timeout()
+                    connection.sendall(f"{text}\n".encode("ascii"))
+                    for _ in range(4):
+                        check_timeout()
+                        response = reader.readline(65537)
+                        if not response:
+                            raise ConnectionError("MHO5054 closed the SCPI connection")
+                        if len(response) > 65536 or not response.endswith(b"\n"):
+                            raise ValueError("MHO5054 SCPI response is too large or incomplete")
+                        value = response.decode("ascii", errors="strict").strip()
+                        if value:
+                            return value
+                    raise ValueError("MHO5054 returned an empty SCPI response")
+
+                for text in writes:
+                    check_timeout()
+                    connection.sendall(f"{text}\n".encode("ascii"))
+                if writes and query("*OPC?") != "1":
+                    raise RuntimeError("MHO5054 did not report operation complete")
+                settings = {
+                    "timebaseSeconds": self.setting_number(
+                        float(query(":TIMebase:MAIN:SCALe?")), "Timebase readback", positive=True,
+                    ),
+                    "channels": [],
+                }
+                channels = ([channel] if channel is not None else range(1, 5)) if action != "timebase" else []
+                for number in channels:
+                    settings["channels"].append({
+                        "channel": number,
+                        "scaleVolts": self.setting_number(
+                            float(query(f":CHANnel{number}:SCALe?")), "Scale readback", positive=True,
+                        ),
+                        "offsetVolts": self.setting_number(
+                            float(query(f":CHANnel{number}:OFFSet?")), "Offset readback",
+                        ),
+                    })
+                actual = settings["channels"][0] if action == "apply" else settings
+                mismatches = [
+                    f"{name}: requested {value:.12g}, read {actual[name]:.12g}"
+                    for name, value in expected.items()
+                    if not math.isclose(actual[name], value, rel_tol=1e-5, abs_tol=1e-15)
+                ]
+                return {"settings": settings, "mismatches": mismatches}
+
 
 class RigolGenerator:
     """Small SCPI client for RIGOL DG4000-series signal generators."""
 
     WAVEFORMS = {
-        "triangle": ("RAMP", "TRIangle"),
-        "sine": ("SINusoid", "SINusoid"),
-        "square": ("SQUare", "SQUare"),
-        "pulse": ("PULSe", "PULSe"),
+        "triangle": "RAMP",
+        "sine": "SINusoid",
+        "square": "SQUare",
+        "pulse": "PULSe",
     }
 
     def __init__(self, ip: str, port: int = DEFAULT_GENERATOR_PORT, timeout_s: float = 5.0) -> None:
         self.connection = socket.create_connection((ip, port), timeout=timeout_s)
         self.connection.settimeout(timeout_s)
+        self.timeout_s = timeout_s
+        self.deadline = None
 
     def query(self, command: str) -> str:
+        def check_timeout():
+            if self.deadline is not None:
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Generator configuration readback timed out")
+                self.connection.settimeout(min(self.timeout_s, remaining))
+
+        check_timeout()
         self.connection.sendall(f"{command}\n".encode("ascii"))
         # DG4102 firmware may emit an empty line before LOAD query responses.
         for _ in range(4):
             response = bytearray()
             while True:
+                check_timeout()
                 chunk = self.connection.recv(1)
                 if not chunk:
                     raise ConnectionError("DG4102 closed the SCPI connection")
@@ -147,12 +631,7 @@ class RigolGenerator:
 
         commands = [
             f":OUTPut{channel}:LOAD {'INFinity' if load == 'INF' else '50'}",
-            # DG4102 selects the waveform through the SHAPe command and
-            # takes the waveform name as its argument.  Sending a waveform
-            # name as a command path (for example FUNCtion:RAMP) is ignored
-            # by the instrument, leaving the previous/default SIN waveform
-            # active and causing the readback check to fail.
-            f":SOURce{channel}:FUNCtion:SHAPe {self.WAVEFORMS[waveform][0]}",
+            f":SOURce{channel}:FUNCtion:SHAPe {self.WAVEFORMS[waveform]}",
             f":SOURce{channel}:VOLTage:UNIT VPP",
             f":SOURce{channel}:VOLTage {amplitude_vpp:.9g}",
             f":SOURce{channel}:VOLTage:OFFSet 0",
@@ -164,31 +643,26 @@ class RigolGenerator:
             commands.append(f":SOURce{channel}:FUNCtion:SQUare:DCYCle 50")
         elif waveform == "pulse":
             commands.append(f":SOURce{channel}:PULSe:DCYCle 50")
-        commands.append(f":OUTPut{channel}:STATe {'ON' if output_enabled else 'OFF'}")
 
         for command in commands:
             self.connection.sendall(f"{command}\n".encode("ascii"))
         if self.query("*OPC?") != "1":
             raise RuntimeError("DG4102 did not report operation complete")
 
-        settings = {
-            "identity": self.query("*IDN?"),
-            "waveform": self.query(f":SOURce{channel}:FUNCtion:SHApe?"),
-            "amplitudeVpp": float(self.query(f":SOURce{channel}:VOLTage?")),
-            "frequencyHz": float(self.query(f":SOURce{channel}:FREQuency?")),
-            "output": self.query(f":OUTPut{channel}:STATe?"),
-            "load": self.query(f":OUTPut{channel}:LOAD?"),
-        }
+        settings = self.read(channel)
         expected_waveform = {"triangle": "RAMP", "sine": "SIN", "square": "SQU", "pulse": "PULS"}[waveform]
         if not str(settings["waveform"]).upper().startswith(expected_waveform):
-            raise RuntimeError(
-                f"Waveform readback mismatch: expected {expected_waveform}, "
-                f"got {settings['waveform']}"
-            )
+            raise RuntimeError(f"Waveform readback mismatch: requested {expected_waveform}, received {settings['waveform']}; output was not enabled by this request")
+        if waveform == "triangle":
+            symmetry = float(self.query(f":SOURce{channel}:FUNCtion:RAMP:SYMMetry?"))
+            if not math.isfinite(symmetry) or not math.isclose(symmetry, 50, abs_tol=1e-6):
+                raise RuntimeError(f"Triangle symmetry readback mismatch: expected 50%, received {symmetry}%; output was not enabled by this request")
+            settings["symmetryPercent"] = symmetry
         if abs(settings["amplitudeVpp"] - amplitude_vpp) > max(0.001, amplitude_vpp * 0.001):
             raise RuntimeError(f"Amplitude readback mismatch: {settings['amplitudeVpp']} Vpp")
         if abs(settings["frequencyHz"] - frequency_hz) > max(0.001, frequency_hz * 0.001):
             raise RuntimeError(f"Frequency readback mismatch: {settings['frequencyHz']} Hz")
+        settings["output"] = self.set_output(channel, output_enabled)
         if settings["output"] != ("ON" if output_enabled else "OFF"):
             raise RuntimeError(f"Output-state readback mismatch: {settings['output']}")
         return settings
@@ -215,11 +689,364 @@ class RigolGenerator:
             raise RuntimeError("DG4102 did not report operation complete")
         return self.query(f":OUTPut{channel}:STATe?")
 
+    def snapshot(self) -> dict:
+        """Read both physical channels without changing units or output state."""
+        self.deadline = time.monotonic() + 10
+        identity = self.query("*IDN?")
+        parts = identity.upper().split(",")
+        if len(parts) < 2 or "RIGOL" not in parts[0] or parts[1].replace(" ", "") != "DG4102":
+            raise ValueError(f"Expected RIGOL DG4102, received: {identity}")
+        channels = []
+        for channel in (1, 2):
+            prefix = f":SOURce{channel}"
+            waveform = self.query(f"{prefix}:FUNCtion:SHAPe?").upper()
+            unit = self.query(f"{prefix}:VOLTage:UNIT?").upper()
+            if unit not in ("VPP", "VRMS", "DBM"):
+                raise ValueError(f"Invalid generator amplitude unit: {unit}")
+            entry = {
+                "channel": channel, "waveform": waveform, "amplitudeUnit": unit,
+                "amplitude": RigolScope.setting_number(float(self.query(f"{prefix}:VOLTage?")), "Generator amplitude"),
+                "frequencyHz": RigolScope.setting_number(float(self.query(f"{prefix}:FREQuency?")), "Generator frequency", positive=True),
+                "offsetVolts": RigolScope.setting_number(float(self.query(f"{prefix}:VOLTage:OFFSet?")), "Generator offset"),
+                "output": self.query(f":OUTPut{channel}:STATe?").upper(),
+                "load": self.query(f":OUTPut{channel}:LOAD?"),
+            }
+            if entry["output"] not in ("ON", "OFF", "1", "0"):
+                raise ValueError("Invalid generator output state")
+            if unit == "VPP":
+                entry["amplitudeVpp"] = entry["amplitude"]
+            if waveform.startswith("RAMP"):
+                entry["symmetryPercent"] = RigolScope.setting_number(float(self.query(f"{prefix}:FUNCtion:RAMP:SYMMetry?")), "Ramp symmetry")
+            elif waveform.startswith(("SQU", "PULS")):
+                field = "FUNCtion:SQUare:DCYCle" if waveform.startswith("SQU") else "PULSe:DCYCle"
+                entry["dutyCyclePercent"] = RigolScope.setting_number(float(self.query(f"{prefix}:{field}?")), "Duty cycle")
+            channels.append(entry)
+        return {"identity": identity, "channels": channels}
+
     def close(self) -> None:
         try:
             self.connection.close()
         except OSError:
             pass
+
+
+class ScopeCaptureStore:
+    """Stream one complete capture into an exclusive local run directory."""
+
+    def __init__(self, root: Path, threshold: object, trial: object = None) -> None:
+        if not isinstance(threshold, str):
+            raise ValueError("A threshold/code is required")
+        threshold = threshold.strip()
+        if (not threshold or len(threshold) > 80 or re.search(r'[<>:"/\\|?*\x00-\x1f]', threshold)
+                or threshold.endswith((".", " ")) or set(threshold) == {"."}):
+            raise ValueError("Enter a threshold/code without invalid filename characters")
+        if trial is not None and (isinstance(trial, bool) or not isinstance(trial, int) or not 1 <= trial <= 999999):
+            raise ValueError("Trial must be an integer from 1 to 999999, or blank")
+        self.root = Path(root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        prefix = f"{threshold}_".casefold()
+        names = [entry.name.casefold() for entry in self.root.iterdir()]
+        maximum = 0
+        for name in names:
+            if name.startswith(prefix):
+                match = re.match(r"(\d+)(?:$|[_.])", name[len(prefix):])
+                if match:
+                    maximum = max(maximum, int(match[1]))
+        number = trial if trial is not None else maximum + 1
+        while True:
+            if number > 999999:
+                raise ValueError("Trial numbers for this threshold are exhausted")
+            base_name = f"{threshold}_{number}"
+            lower = base_name.casefold()
+            if any(name == lower or name.startswith(lower + ".") or name.startswith(lower + "_") for name in names):
+                raise ValueError("A record already exists for this threshold and trial")
+            directory = self.root / base_name
+            # mkdir is exclusive across tabs/processes; never reuse an existing run.
+            try:
+                directory.mkdir()
+                break
+            except FileExistsError:
+                if trial is not None:
+                    raise ValueError("A record already exists for this threshold and trial")
+                number += 1
+        self.directory = directory
+        self.base_name = base_name
+        self.threshold = threshold
+        self.trial = number
+        self.header = None
+        self.channels = {}
+        self.files = []
+        self.writer = None
+        self.active_channel = None
+        self.marker = directory / "INCOMPLETE.txt"
+        self.marker.write_text("Capture in progress. This record is incomplete until this marker is removed.\n", encoding="utf-8")
+
+    def close_channel(self) -> None:
+        if self.writer is None:
+            return
+        info = self.channels[self.active_channel]
+        if info["received"] != info["info"]["points"]:
+            raise ValueError("Incomplete channel memory data")
+        self.writer.flush()
+        os.fsync(self.writer.fileno())
+        self.writer.close()
+        self.writer = None
+
+    def write_event(self, event: dict) -> None:
+        state = event.get("state")
+        if state == "capture-start":
+            header = event["capture"]
+            depth = header.get("memoryDepth")
+            enabled = header.get("enabledChannels", [])
+            if (self.header is not None or header.get("mode") != "raw"
+                    or isinstance(depth, bool) or not isinstance(depth, int) or not 1 <= depth <= MAX_CAPTURE_POINTS
+                    or not isinstance(enabled, list) or not 1 <= len(enabled) <= 4
+                    or any(type(channel) is not int or channel not in (1, 2, 3, 4) for channel in enabled)
+                    or len(set(enabled)) != len(enabled)):
+                raise ValueError("Invalid full-memory capture header")
+            image = base64.b64decode(header["screenshotJpeg"], validate=True)
+            if not image.startswith(b"\xff\xd8\xff"):
+                raise ValueError("Invalid capture JPEG")
+            self.header = {key: value for key, value in header.items() if key != "screenshotJpeg"}
+            filename = f"{self.base_name}.jpg"
+            with (self.directory / filename).open("xb") as stream:
+                stream.write(image)
+                stream.flush()
+                os.fsync(stream.fileno())
+            self.files.append(filename)
+            return
+        if self.header is None:
+            raise ValueError("Missing full-memory capture header")
+        if state == "capture-channel":
+            self.close_channel()
+            info = event["channel"]
+            channel = info.get("channel")
+            if (type(channel) is not int or channel not in self.header["enabledChannels"]
+                    or channel in self.channels or info.get("points") != self.header["memoryDepth"]):
+                raise ValueError("Invalid channel memory metadata")
+            filename = f"{self.base_name}_CH{channel}.csv"
+            self.writer = (self.directory / filename).open("x", encoding="ascii", newline="")
+            self.writer.write("time_s,voltage_V\r\n")
+            self.active_channel = channel
+            self.channels[channel] = {"received": 0, "info": info}
+            self.files.append(filename)
+            return
+        if state != "capture-chunk" or self.writer is None or event.get("channel") != self.active_channel:
+            raise ValueError("Invalid capture chunk sequence")
+        progress = self.channels[self.active_channel]
+        points, csv = event.get("points"), event.get("csv")
+        if (type(points) is not int or not 1 <= points <= CAPTURE_CHUNK_POINTS
+                or event.get("start") != progress["received"] + 1
+                or progress["received"] + points > progress["info"]["points"]
+                or not isinstance(csv, str) or len(csv) > 2 * 1024 * 1024
+                or not csv.endswith("\r\n") or csv.count("\n") != points):
+            raise ValueError("Incomplete or out-of-order capture memory chunk")
+        self.writer.write(csv)
+        progress["received"] += points
+
+    def finish(self, capture: dict, build: str) -> dict:
+        if (self.header is None or capture.get("mode") != "raw"
+                or capture.get("memoryDepth") != self.header["memoryDepth"]
+                or len(capture.get("channels", [])) != len(self.header["enabledChannels"])
+                or set(self.channels) != set(self.header["enabledChannels"])
+                or len({info["channel"] for info in capture["channels"]}) != len(self.channels)
+                or any(info != self.channels.get(info["channel"], {}).get("info") for info in capture["channels"])
+                or any(item["received"] != item["info"]["points"] for item in self.channels.values())):
+            raise ValueError("Full memory capture did not complete")
+        self.close_channel()
+        metadata = {
+            **capture, "schemaVersion": 3, "complete": True, "threshold": self.threshold,
+            "trial": self.trial, "build": build, "savedAt": time.time(),
+            "bridgeBuild": BRIDGE_BUILD,
+            "captureTime": datetime.fromtimestamp(capture["capturedAt"], timezone.utc).isoformat(),
+            "savedTime": datetime.now(timezone.utc).isoformat(),
+            "savedPath": str(self.directory), "files": list(self.files),
+        }
+        metadata.pop("screenshotJpeg", None)
+        filename = f"{self.base_name}.json"
+        with (self.directory / filename).open("x", encoding="utf-8") as stream:
+            json.dump(metadata, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        self.files.append(filename)
+        self.marker.unlink()
+        return {**capture, "savedPath": str(self.directory), "baseName": self.base_name,
+                "trial": self.trial, "threshold": self.threshold, "files": list(self.files)}
+
+    def fail(self, error: Exception, stage: str) -> None:
+        """Keep enough diagnostics beside partial data without marking it complete."""
+        report = {"complete": False, "bridgeBuild": BRIDGE_BUILD, "stage": stage,
+                  "error": str(error) or error.__class__.__name__, "errorType": error.__class__.__name__,
+                  "failedAt": datetime.now(timezone.utc).isoformat(),
+                  "channels": {str(channel): {"received": item["received"], "expected": item["info"]["points"]}
+                               for channel, item in self.channels.items()}}
+        # Keep the marker as the sole failure file, so it cannot be mistaken for
+        # the successful measurement JSON or imported as measurement data.
+        self.marker.write_text("Capture failed. This record is INCOMPLETE.\n"
+                               + json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def close(self) -> None:
+        if self.writer is not None:
+            self.writer.close()
+            self.writer = None
+
+
+class SiglentSupply:
+    """SPD3303X setpoints and explicit per-channel output control."""
+
+    def __init__(self, ip: str, port: int = 5025) -> None:
+        self.ip = ip
+        self.port = port
+
+    def outputs_off(self) -> dict:
+        """Stop both timers and all three outputs regardless of tracking mode."""
+        deadline = time.monotonic() + 12
+        with socket.create_connection((self.ip, self.port), timeout=3) as connection:
+            connection.settimeout(3)
+            with connection.makefile("rb") as reader:
+                def send(text):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("SPD3303X shutdown timed out; verify outputs on the panel")
+                    connection.settimeout(min(3, remaining))
+                    connection.sendall(f"{text}\n".encode("ascii"))
+
+                def query(text):
+                    send(text)
+                    for _ in range(4):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("SPD3303X shutdown timed out")
+                        connection.settimeout(min(3, remaining))
+                        line = reader.readline(4097)
+                        if not line or len(line) > 4096 or not line.endswith(b"\n"):
+                            raise ValueError("Invalid SPD3303X response during shutdown")
+                        value = line.decode("ascii").strip()
+                        if value:
+                            return value
+                    raise ValueError("Empty SPD3303X shutdown response")
+
+                identity = query("*IDN?")
+                parts = identity.upper().split(",")
+                if len(parts) < 2 or "SIGLENT" not in parts[0] or parts[1].strip() != "SPD3303X":
+                    raise ValueError(f"Expected SIGLENT SPD3303X, received: {identity}")
+                for text in ("TIMEr CH1,OFF", "TIMEr CH2,OFF", "OUTPut CH1,OFF",
+                             "OUTPut CH2,OFF", "OUTPut CH3,OFF"):
+                    send(text)
+                for _ in range(5):
+                    value = query("SYSTem:STATus?")
+                    if not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]{1,4}", value):
+                        raise ValueError("Invalid SPD3303X shutdown status")
+                    status = int(value, 16)
+                    if status & 0xf0 == 0:
+                        break
+                    time.sleep(0.05)
+                if status & 0xf0:
+                    raise RuntimeError("SPD3303X output or timer remains on; check the instrument")
+                return {"identity": identity, "outputs": {"1": False, "2": False},
+                        "timersOff": True, "ch3OffSent": True, "ch3Verified": False}
+
+    def configure(self, command: dict) -> dict:
+        action = command.get("type")
+        channel = command.get("channel")
+        if isinstance(channel, bool) or not isinstance(channel, int) or channel not in (1, 2):
+            raise ValueError("SPD3303X channel must be 1 or 2")
+        if action not in ("read", "apply", "output"):
+            raise ValueError("SPD3303X supports read, apply, or output")
+        if action == "output" and not isinstance(command.get("enabled"), bool):
+            raise ValueError("SPD3303X output enabled must be a boolean")
+        expected = {}
+        if action == "apply":
+            for key, maximum in (("voltage", 32), ("current", 3.2)):
+                value = RigolScope.setting_number(command.get(key), key)
+                if not 0 <= value <= maximum:
+                    raise ValueError(f"{key} must be between 0 and {maximum}")
+                expected[key] = value
+        deadline = time.monotonic() + 10
+        with socket.create_connection((self.ip, self.port), timeout=4) as connection:
+            def check_timeout() -> None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("SPD3303X settings operation timed out")
+                connection.settimeout(min(4, remaining))
+
+            check_timeout()
+            with connection.makefile("rb") as reader:
+                def send(text: str) -> None:
+                    check_timeout()
+                    connection.sendall(f"{text}\n".encode("ascii"))
+
+                def query(text: str) -> str:
+                    send(text)
+                    for _ in range(4):
+                        check_timeout()
+                        line = reader.readline(4097)
+                        if not line:
+                            raise ConnectionError("SPD3303X closed the connection")
+                        if len(line) > 4096 or not line.endswith(b"\n"):
+                            raise ValueError("Invalid SPD3303X response")
+                        value = line.decode("ascii").strip()
+                        if value:
+                            return value
+                    raise ValueError("Empty SPD3303X response")
+
+                identity = query("*IDN?")
+                parts = identity.split(",")
+                if len(parts) < 2 or "SIGLENT" not in parts[0].upper() or parts[1].strip().upper() != "SPD3303X":
+                    raise ValueError(f"Expected SIGLENT SPD3303X, received: {identity}")
+                def read_status() -> int:
+                    value = query("SYSTem:STATus?")
+                    if not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]{1,4}", value):
+                        raise ValueError("Invalid SPD3303X status readback")
+                    return int(value, 16)
+
+                if action in ("apply", "output"):
+                    status = read_status()
+                    if ((status >> 2) & 3) != 1:
+                        raise ValueError("Select independent mode on the SPD3303X before changing settings or output")
+                    if status & (1 << (channel + 5)):
+                        raise ValueError(f"Turn off the CH{channel} timer before changing settings or output")
+                if action == "apply":
+                    send(f"CH{channel}:CURRent {expected['current']:.12g}")
+                    current = RigolScope.setting_number(float(query(f"CH{channel}:CURRent?")), "Current limit readback")
+                    if not math.isclose(current, expected["current"], rel_tol=1e-6, abs_tol=1e-9):
+                        voltage = RigolScope.setting_number(float(query(f"CH{channel}:VOLTage?")), "Voltage readback")
+                        if not 0 <= current <= 3.2 or not 0 <= voltage <= 32:
+                            raise ValueError("SPD3303X readback is outside supported ranges")
+                        return {
+                            "settings": {"channel": channel, "voltage": voltage, "current": current, "output": bool(read_status() & (1 << (channel + 3)))},
+                            "mismatches": ["current"],
+                            "voltageSkipped": True,
+                        }
+                    send(f"CH{channel}:VOLTage {expected['voltage']:.12g}")
+                settings = {
+                    "channel": channel,
+                    "voltage": RigolScope.setting_number(float(query(f"CH{channel}:VOLTage?")), "Voltage readback"),
+                    "current": RigolScope.setting_number(float(query(f"CH{channel}:CURRent?")), "Current readback"),
+                }
+                if not 0 <= settings["voltage"] <= 32 or not 0 <= settings["current"] <= 3.2:
+                    raise ValueError("SPD3303X readback is outside supported ranges")
+                mismatches = [
+                    key for key, value in expected.items()
+                    if not math.isclose(settings[key], value, rel_tol=1e-6, abs_tol=1e-9)
+                ]
+                if action == "output":
+                    # Explicit ON/OFF is idempotent; never toggle or apply form values.
+                    requested = command["enabled"]
+                    send(f"OUTPut CH{channel},{'ON' if requested else 'OFF'}")
+                    for _ in range(5):
+                        actual_status = read_status()
+                        if bool(actual_status & (1 << (channel + 3))) == requested:
+                            break
+                        time.sleep(0.05)
+                    if (actual_status ^ status) & (1 << ((3 - channel) + 3)):
+                        raise RuntimeError("The other channel output changed during the operation; read both channels and check the instrument")
+                    if bool(actual_status & (1 << (channel + 3))) != requested:
+                        mismatches.append("output")
+                else:
+                    actual_status = read_status()
+                settings["output"] = bool(actual_status & (1 << (channel + 3)))
+                return {"settings": settings, "mismatches": mismatches}
 
 
 class WebSocketClient:
@@ -289,32 +1116,48 @@ class WebSocketClient:
 class UpstreamWebSocket:
     """Minimal WebSocket client for RIGOL's local H.264 screen stream."""
 
-    def __init__(self, ip: str, port: int, timeout_s: float = 30.0) -> None:
+    def __init__(self, ip: str, port: int, timeout_s: float = 8.0) -> None:
+        self.send_lock = threading.Lock()
+        self.closed = False
+        self.fragment_opcode = None
+        self.fragment_payload = bytearray()
         self.connection = socket.create_connection((ip, port), timeout=timeout_s)
         self.connection.settimeout(timeout_s)
         self.stream = self.connection.makefile("rb")
-        key = base64.b64encode(bytes(range(16))).decode("ascii")
-        request = (
-            f"GET / HTTP/1.1\r\n"
-            f"Host: {ip}:{port}\r\n"
-            f"Origin: http://{ip}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self.connection.sendall(request.encode("ascii"))
-        response = bytearray()
-        while b"\r\n\r\n" not in response:
-            chunk = self.stream.read(1)
-            if not chunk:
-                raise ConnectionError("RIGOL video WebSocket closed during handshake")
-            response.extend(chunk)
-            if len(response) > 16384:
-                raise ValueError("RIGOL video WebSocket handshake is too large")
-        status_line = bytes(response).split(b"\r\n", 1)[0]
-        if b" 101 " not in status_line:
-            raise ConnectionError(f"RIGOL video WebSocket rejected: {status_line.decode('latin-1')}")
+        try:
+            key = base64.b64encode(bytes(range(16))).decode("ascii")
+            request = (
+                f"GET / HTTP/1.1\r\n"
+                f"Host: {ip}:{port}\r\n"
+                f"Origin: http://{ip}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            self.connection.sendall(request.encode("ascii"))
+            response = bytearray()
+            while b"\r\n\r\n" not in response:
+                chunk = self.stream.read(1)
+                if not chunk:
+                    raise ConnectionError("RIGOL video WebSocket closed during handshake")
+                response.extend(chunk)
+                if len(response) > 16384:
+                    raise ValueError("RIGOL video WebSocket handshake is too large")
+            status_line = bytes(response).split(b"\r\n", 1)[0]
+            if b" 101 " not in status_line:
+                self.close()
+                raise ConnectionError(f"RIGOL video WebSocket rejected: {status_line.decode('latin-1')}")
+            # The handshake has a deadline; a paused/static display does not.
+            # The relay heartbeat detects dead peers without expiring an idle read.
+            self.connection.settimeout(None)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except (OSError, ValueError, EOFError):
+            self.close()
+            raise
+
+    def send_text(self, text: str) -> None:
+        self.send_frame(1, text.encode("utf-8"))
 
     def send_frame(self, opcode: int, payload: bytes = b"") -> None:
         mask = os.urandom(4)
@@ -326,46 +1169,59 @@ class UpstreamWebSocket:
             header = bytes((0x80 | opcode, 0x80 | 126)) + struct.pack("!H", length)
         else:
             header = bytes((0x80 | opcode, 0x80 | 127)) + struct.pack("!Q", length)
-        self.connection.sendall(header + mask + masked)
-
-    def send_text(self, text: str) -> None:
-        self.send_frame(1, text.encode("utf-8"))
+        with self.send_lock:
+            if self.closed:
+                raise ConnectionError("RIGOL video connection is closed")
+            self.connection.sendall(header + mask + masked)
 
     def read_frame(self) -> tuple[int, bytes]:
-        first, second = read_exact(self.stream, 2)
-        final = (first & 0x80) != 0
-        opcode = first & 0x0F
-        masked = (second & 0x80) != 0
-        length = second & 0x7F
-        if length == 126:
-            length = struct.unpack("!H", read_exact(self.stream, 2))[0]
-        elif length == 127:
-            length = struct.unpack("!Q", read_exact(self.stream, 8))[0]
-        if length > 8 * 1024 * 1024:
-            raise ValueError("RIGOL video frame is too large")
-        mask = read_exact(self.stream, 4) if masked else b""
-        payload = bytearray(read_exact(self.stream, length))
-        if masked:
-            for index in range(length):
-                payload[index] ^= mask[index % 4]
-        while not final and opcode != 8:
+        while True:
             first, second = read_exact(self.stream, 2)
             final = (first & 0x80) != 0
+            opcode = first & 0x0F
             masked = (second & 0x80) != 0
-            part_length = second & 0x7F
-            if part_length == 126:
-                part_length = struct.unpack("!H", read_exact(self.stream, 2))[0]
-            elif part_length == 127:
-                part_length = struct.unpack("!Q", read_exact(self.stream, 8))[0]
-            part_mask = read_exact(self.stream, 4) if masked else b""
-            part = bytearray(read_exact(self.stream, part_length))
+            length = second & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", read_exact(self.stream, 2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", read_exact(self.stream, 8))[0]
+            if length > 8 * 1024 * 1024:
+                raise ValueError("RIGOL video frame is too large")
+            mask = read_exact(self.stream, 4) if masked else b""
+            payload = bytearray(read_exact(self.stream, length))
             if masked:
-                for index in range(part_length):
-                    part[index] ^= part_mask[index % 4]
-            payload.extend(part)
-        return opcode, bytes(payload)
+                for index in range(length):
+                    payload[index] ^= mask[index % 4]
+            if opcode >= 8:
+                if not final or length > 125:
+                    raise ValueError("Invalid RIGOL WebSocket control frame")
+                return opcode, bytes(payload)
+            if opcode == 0:
+                if self.fragment_opcode is None:
+                    raise ValueError("Unexpected RIGOL continuation frame")
+                self.fragment_payload.extend(payload)
+                if len(self.fragment_payload) > 8 * 1024 * 1024:
+                    raise ValueError("RIGOL video message is too large")
+                if not final:
+                    continue
+                opcode, payload = self.fragment_opcode, self.fragment_payload
+                self.fragment_opcode, self.fragment_payload = None, bytearray()
+            elif opcode not in (1, 2) or self.fragment_opcode is not None:
+                raise ValueError("Invalid RIGOL WebSocket data frame")
+            elif not final:
+                self.fragment_opcode, self.fragment_payload = opcode, payload
+                continue
+            return opcode, bytes(payload)
 
     def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        # Unblock the reader thread before closing its buffered file.
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         try:
             self.stream.close()
         except OSError:
@@ -384,8 +1240,13 @@ class BridgeState:
         interval_ms: int,
         allowed_origins: list[str],
         access_key: str,
+        runs_directory: Path = DEFAULT_RUNS_DIRECTORY,
     ) -> None:
         self.lock = threading.RLock()
+        self.scope_control_lock = threading.Lock()
+        self.runs_directory = Path(runs_directory).resolve()
+        self.supply_control_lock = threading.Lock()
+        self.generator_control_lock = threading.Lock()
         self.clients: set[WebSocketClient] = set()
         self.scope_ip = scope_ip
         self.scope_port = scope_port
@@ -475,7 +1336,8 @@ class BridgeState:
                 continue
 
             try:
-                image = RigolScope(scope_ip, scope_port).capture_image()
+                with self.scope_control_lock:
+                    image = RigolScope(scope_ip, scope_port).capture_image()
                 self.last_capture = time.time()
                 self.last_error = ""
                 self.broadcast({
@@ -513,6 +1375,7 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
                 return
             payload = json.dumps({
                 "status": "ok",
+                "bridgeBuild": BRIDGE_BUILD,
                 "scopeIp": self.bridge.scope_ip,
                 "clients": len(self.bridge.clients),
             }).encode("utf-8")
@@ -523,12 +1386,14 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
 
-        if path not in ("/scope", "/video", "/generator") or self.headers.get("Upgrade", "").lower() != "websocket":
+        websocket_paths = ("/scope", "/video", "/scope-control", "/generator", "/supply", "/instruments")
+        if path not in websocket_paths or self.headers.get("Upgrade", "").lower() != "websocket":
             payload = (
                 b"RIGOL scope bridge is running. Use ws://127.0.0.1:8765/video "
-                b"for H.264 video, /scope for screenshots, or /generator for DG4102 control."
+                b"for H.264 video, /scope for screenshots, /scope-control for scope settings, "
+                b"/generator for DG4102 control, or /supply for SPD3303X settings."
             )
-            self.send_response(426 if path in ("/scope", "/video", "/generator") else 200)
+            self.send_response(426 if path in websocket_paths else 200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
@@ -558,6 +1423,15 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         client = WebSocketClient(self.connection, self.rfile, self.wfile)
+        if path == "/instruments":
+            self.handle_instruments(client)
+            return
+        if path == "/supply":
+            self.handle_supply(client)
+            return
+        if path == "/scope-control":
+            self.handle_scope_control(client)
+            return
         if path == "/generator":
             self.handle_generator(client)
             return
@@ -593,6 +1467,8 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
                         self.bridge.status("configured", "示波器连接参数已更新")
                     elif command.get("type") == "capture":
                         self.bridge.wake.set()
+                    elif command.get("type") == "heartbeat":
+                        client.send_json({"type": "heartbeat", "state": "ok"})
                 except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
                     client.send_json({"type": "status", "state": "error", "message": str(error)})
         except (ConnectionError, OSError, EOFError, ValueError):
@@ -601,6 +1477,265 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.bridge.remove_client(client)
             client.close()
+
+    def shutdown_instrument(self, name: str, config: object) -> dict:
+        result = {"instrument": name, "state": "error"}
+        try:
+            if not isinstance(config, dict):
+                raise ValueError("Missing instrument address")
+            ip = str(config.get("ip", "")).strip()
+            ipaddress.ip_address(ip)
+            port = config.get("port", DEFAULT_GENERATOR_PORT if name == "generator" else 5025)
+            if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+                raise ValueError("Invalid instrument port")
+            result["ip"] = ip
+            lock = {"scope": self.bridge.scope_control_lock, "generator": self.bridge.generator_control_lock,
+                    "supply": self.bridge.supply_control_lock}[name]
+            if not lock.acquire(timeout=1):
+                raise RuntimeError("Instrument is busy; shutdown was not queued. Retry after its operation finishes")
+            try:
+                if name == "scope":
+                    result.update(RigolScope(ip, port).acquisition({"type": "stop"}), state="ok")
+                elif name == "supply":
+                    result.update(settings=SiglentSupply(ip, port).outputs_off(), state="warning",
+                                  message="CH1/CH2 outputs and timers confirmed off. CH3 OFF sent; firmware provides no CH3 status readback")
+                else:
+                    generator = RigolGenerator(ip, port, timeout_s=3)
+                    try:
+                        generator.deadline = time.monotonic() + 12
+                        parts = generator.query("*IDN?").upper().split(",")
+                        if len(parts) < 2 or "RIGOL" not in parts[0] or parts[1].replace(" ", "") != "DG4102":
+                            raise ValueError("Expected RIGOL DG4102")
+                        # Send OFF to both before readback, so failure on one
+                        # query never prevents sending OFF to the other channel.
+                        generator.connection.sendall(b":OUTPut1:STATe OFF\n:OUTPut2:STATe OFF\n")
+                        outputs = {str(channel): generator.query(f":OUTPut{channel}:STATe?").upper() for channel in (1, 2)}
+                        result["outputs"] = outputs
+                        if any(value not in ("OFF", "0") for value in outputs.values()):
+                            raise RuntimeError("DG4102 output remains on; check the instrument")
+                        result["state"] = "ok"
+                    finally:
+                        generator.close()
+            finally:
+                lock.release()
+        except (OSError, ValueError, RuntimeError, UnicodeError) as error:
+            result["message"] = str(error)
+        return result
+
+    def handle_instruments(self, client: WebSocketClient) -> None:
+        try:
+            opcode, payload = client.read_frame()
+            command = json.loads(payload.decode("utf-8")) if opcode == 1 else None
+            if not isinstance(command, dict) or command.get("type") != "shutdown":
+                raise ValueError("Expected an explicit shutdown command")
+            # Independent devices must still be stopped if another is offline.
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                futures = [executor.submit(self.shutdown_instrument, name, command.get(name))
+                           for name in ("generator", "supply", "scope")]
+                results = [future.result() for future in futures]
+            client.send_json({"type": "instruments", "state": "warning" if any(r["state"] != "ok" for r in results) else "ok",
+                              "results": results})
+        except (OSError, ValueError, RuntimeError, UnicodeError, EOFError) as error:
+            try:
+                client.send_json({"type": "instruments", "state": "error", "message": str(error)})
+            except OSError:
+                pass
+        finally:
+            self.close_connection = True
+            client.close()
+
+    def handle_scope_control(self, client: WebSocketClient) -> None:
+        try:
+            while not self.bridge.stopping.is_set():
+                opcode, payload = client.read_frame()
+                if opcode == 8:
+                    break
+                if opcode == 9:
+                    client.send_frame(10, payload)
+                    continue
+                if opcode != 1:
+                    continue
+                saved_path = None
+                stage = 'validating scope request'
+                try:
+                    command = json.loads(payload.decode("utf-8"))
+                    if not isinstance(command, dict):
+                        raise ValueError("Scope command must be a JSON object")
+                    ip = str(command.get("ip", self.bridge.scope_ip)).strip()
+                    ipaddress.ip_address(ip)
+                    port = command.get("port", self.bridge.scope_port)
+                    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+                        raise ValueError("Scope port must be an integer between 1 and 65535")
+                    if not self.bridge.scope_control_lock.acquire(timeout=1):
+                        raise RuntimeError("Oscilloscope is busy; retry after the current operation")
+                    try:
+                        scope = RigolScope(ip, port)
+                        stage = f'communicating with oscilloscope {ip}:{port}'
+                        if command.get('type') == 'screen-read':
+                            image = scope.capture_image()
+                            client.send_json({'type': 'scope-control', 'state': 'ok',
+                                              'screenshot': {'type': 'screenshot', 'mimeType': 'image/jpeg',
+                                                             'data': base64.b64encode(image).decode('ascii'),
+                                                             'capturedAt': time.time()}})
+                            continue
+                        if command.get("type") == "capture-save":
+                            if command.get("protocol") == 3 and command.get("destination") == "bridge":
+                                # The browser never supplies an arbitrary filesystem path.
+                                # Validate/reserve the run before stopping the instrument.
+                                stage = 'creating capture directory'
+                                store = ScopeCaptureStore(self.bridge.runs_directory, command.get("threshold"), command.get("trial"))
+                                saved_path = str(store.directory)
+                                try:
+                                    def save_event(event):
+                                        store.write_event(event)
+                                        progress = {key: value for key, value in event.items() if key not in ("csv", "capture")}
+                                        if event["state"] == "capture-start":
+                                            progress["capture"] = {key: value for key, value in event["capture"].items() if key != "screenshotJpeg"}
+                                        client.connection.settimeout(90)
+                                        client.send_json({"type": "scope-control", "state": "capture-progress",
+                                                          "event": event["state"], **{key: value for key, value in progress.items() if key != "state"},
+                                                          "savedPath": str(store.directory), "baseName": store.base_name, "trial": store.trial})
+                                    stage = f'reading stopped oscilloscope {ip}:{port} and saving full memory'
+                                    client.send_json({'type': 'scope-control', 'state': 'capture-progress',
+                                                      'event': 'capture-preparing', 'savedPath': saved_path,
+                                                      'baseName': store.base_name, 'trial': store.trial})
+                                    capture = scope.capture_stopped(emit=save_event, generator_reader=self.capture_generator_reader(command))
+                                    stage = 'finalizing capture files'
+                                    result = store.finish(capture, str(command.get("build", ""))[:100])
+                                    client.send_json({"type": "scope-control", "state": "ok", "capture": result})
+                                except (OSError, RuntimeError, ValueError, EOFError) as error:
+                                    try:
+                                        store.fail(error, stage)
+                                    except OSError:
+                                        logging.exception('Could not persist capture failure details')
+                                    raise
+                                finally:
+                                    try:
+                                        store.close()
+                                    finally:
+                                        client.connection.settimeout(None)
+                                continue
+                            if command.get("protocol") != 2:
+                                raise ValueError("Full memory export requires the updated page; refresh the page and retry")
+                            sequence = 0
+                            def emit(event):
+                                nonlocal sequence
+                                sequence += 1
+                                client.connection.settimeout(90)
+                                client.send_json({"type": "scope-control", **event, "sequence": sequence})
+                                # Disk-write acknowledgement bounds both browser and bridge
+                                # memory, even for hundreds of millions of sample points.
+                                while True:
+                                    opcode, payload = client.read_frame()
+                                    if opcode == 9:
+                                        client.send_frame(10, payload)
+                                        continue
+                                    if opcode != 1:
+                                        raise ConnectionError("Capture client disconnected before saving the chunk")
+                                    ack = json.loads(payload.decode("utf-8"))
+                                    if not isinstance(ack, dict) or ack.get("type") != "capture-ack" or ack.get("sequence") != sequence:
+                                        raise ValueError("Invalid capture write acknowledgement")
+                                    break
+                            try:
+                                capture = scope.capture_stopped(emit=emit, generator_reader=self.capture_generator_reader(command))
+                            finally:
+                                client.connection.settimeout(None)
+                            client.send_json({"type": "scope-control", "state": "ok", "capture": capture})
+                            continue
+                        result = scope.acquisition(command) if command.get("type") in ("run-stop", "single", "acquisition-read", "stop") else scope.configure(command)
+                    finally:
+                        self.bridge.scope_control_lock.release()
+                    client.send_json({
+                        "type": "scope-control",
+                        "state": "warning" if result["mismatches"] else "ok",
+                        "action": command.get("type"),
+                        "ip": ip,
+                        **result,
+                    })
+                except (UnicodeError, OSError, RuntimeError, ValueError, EOFError) as error:
+                    message = f'{stage}: {str(error) or error.__class__.__name__}'
+                    logging.warning('Scope control failed: %s', message)
+                    client.send_json({
+                        "type": "scope-control",
+                        "state": "error",
+                        "message": message,
+                        **({'savedPath': saved_path} if saved_path else {}),
+                    })
+        except (ConnectionError, OSError, EOFError, ValueError):
+            pass
+        finally:
+            self.close_connection = True
+            client.close()
+
+    def handle_supply(self, client: WebSocketClient) -> None:
+        try:
+            while not self.bridge.stopping.is_set():
+                opcode, payload = client.read_frame()
+                if opcode == 8:
+                    break
+                if opcode == 9:
+                    client.send_frame(10, payload)
+                    continue
+                if opcode != 1:
+                    continue
+                try:
+                    command = json.loads(payload.decode("utf-8"))
+                    if not isinstance(command, dict):
+                        raise ValueError("Supply command must be a JSON object")
+                    ip = str(command.get("ip", "")).strip()
+                    ipaddress.ip_address(ip)
+                    if not self.bridge.supply_control_lock.acquire(timeout=1):
+                        raise RuntimeError("Power supply is busy; retry after the current operation")
+                    try:
+                        result = SiglentSupply(ip).configure(command)
+                    finally:
+                        self.bridge.supply_control_lock.release()
+                    client.send_json({
+                        "type": "supply",
+                        "state": "warning" if result["mismatches"] else "ok",
+                        **result,
+                    })
+                except (UnicodeError, OSError, RuntimeError, ValueError) as error:
+                    client.send_json({"type": "supply", "state": "error", "message": str(error)})
+        except (ConnectionError, OSError, EOFError, ValueError):
+            pass
+        finally:
+            self.close_connection = True
+            client.close()
+
+    def capture_generator_reader(self, command):
+        if "generator" not in command:
+            return None  # Backward compatibility for existing bridge clients.
+        config = command["generator"]
+
+        def read():
+            snapshot = {"status": "error", "source": "instrument-readback",
+                        "queriedAt": time.time()}
+            try:
+                if not isinstance(config, dict):
+                    raise ValueError("Generator configuration is missing")
+                ip = str(config.get("ip", "")).strip()
+                ipaddress.ip_address(ip)
+                port = config.get("port", DEFAULT_GENERATOR_PORT)
+                if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+                    raise ValueError("Invalid generator port")
+                snapshot.update(ip=ip, port=port, selectedChannel=config.get("selectedChannel"))
+                if not self.bridge.generator_control_lock.acquire(timeout=1):
+                    raise RuntimeError("Generator is busy; readback unavailable")
+                try:
+                    generator = RigolGenerator(ip, port, timeout_s=2)
+                    try:
+                        snapshot.update(generator.snapshot(), status="ok")
+                    finally:
+                        generator.close()
+                finally:
+                    self.bridge.generator_control_lock.release()
+            except (OSError, ValueError, RuntimeError, UnicodeError) as error:
+                snapshot["error"] = str(error)
+            snapshot["finishedAt"] = time.time()
+            return snapshot
+
+        return read
 
     def handle_generator(self, client: WebSocketClient) -> None:
         try:
@@ -619,37 +1754,42 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
                     ipaddress.ip_address(ip)
                     port = int(command.get("port", DEFAULT_GENERATOR_PORT))
                     channel = int(command.get("channel", 1))
-                    generator = RigolGenerator(ip, port)
+                    if not self.bridge.generator_control_lock.acquire(timeout=1):
+                        raise RuntimeError("Generator is busy; retry after the current operation")
                     try:
-                        action = command.get("type")
-                        if action == "apply":
-                            settings = generator.apply(
-                                channel=channel,
-                                waveform=str(command.get("waveform", "triangle")),
-                                amplitude_vpp=float(command.get("amplitudeVpp", 1)),
-                                frequency_hz=float(command.get("frequencyHz", 1000)),
-                                load=str(command.get("load", "INF")),
-                                output_enabled=bool(command.get("output", True)),
-                            )
-                        elif action == "read":
-                            settings = generator.read(channel)
-                        elif action == "output":
-                            enabled = bool(command.get("enabled", False))
-                            state = generator.set_output(channel, enabled)
-                            settings = {"output": state}
-                        else:
-                            raise ValueError(f"Unsupported generator action: {action}")
-                        client.send_json({
-                            "type": "generator",
-                            "state": "ok",
-                            "action": action,
-                            "channel": channel,
-                            "ip": ip,
-                            "settings": settings,
-                        })
-                        logging.info("DG4102 %s succeeded at %s channel %d", action, ip, channel)
+                        generator = RigolGenerator(ip, port)
+                        try:
+                            action = command.get("type")
+                            if action == "apply":
+                                settings = generator.apply(
+                                    channel=channel,
+                                    waveform=str(command.get("waveform", "triangle")),
+                                    amplitude_vpp=float(command.get("amplitudeVpp", 1)),
+                                    frequency_hz=float(command.get("frequencyHz", 1000)),
+                                    load=str(command.get("load", "INF")),
+                                    output_enabled=bool(command.get("output", True)),
+                                )
+                            elif action == "read":
+                                settings = generator.read(channel)
+                            elif action == "output":
+                                enabled = bool(command.get("enabled", False))
+                                state = generator.set_output(channel, enabled)
+                                settings = {"output": state}
+                            else:
+                                raise ValueError(f"Unsupported generator action: {action}")
+                            client.send_json({
+                                "type": "generator",
+                                "state": "ok",
+                                "action": action,
+                                "channel": channel,
+                                "ip": ip,
+                                "settings": settings,
+                            })
+                            logging.info("DG4102 %s succeeded at %s channel %d", action, ip, channel)
+                        finally:
+                            generator.close()
                     finally:
-                        generator.close()
+                        self.bridge.generator_control_lock.release()
                 except (UnicodeDecodeError, json.JSONDecodeError, OSError, RuntimeError, ValueError) as error:
                     client.send_json({
                         "type": "generator",
@@ -665,11 +1805,14 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
     def relay_video_stream(self, client: WebSocketClient, parsed: ParseResult) -> None:
         query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
         scope_ip = str(query.get("ip", self.bridge.scope_ip)).strip()
+        upstream = None
         try:
             ipaddress.ip_address(scope_ip)
             upstream = UpstreamWebSocket(scope_ip, DEFAULT_VIDEO_PORT)
             upstream.send_text(json.dumps({"type": "SET_ENCODER", "size": None, "rate": None}))
         except Exception as error:
+            if upstream is not None:
+                upstream.close()
             client.send_json({
                 "type": "status",
                 "state": "error",
@@ -680,31 +1823,51 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
             return
 
         logging.info("Proxying RIGOL H.264 video from %s:%d", scope_ip, DEFAULT_VIDEO_PORT)
-        try:
-            while not self.bridge.stopping.is_set():
-                opcode, payload = upstream.read_frame()
-                if opcode in (1, 2):
-                    client.send_frame(opcode, payload)
-                elif opcode == 8:
-                    break
-                elif opcode == 9:
-                    # The ping originated from the oscilloscope. Reply on
-                    # the upstream connection; forwarding a pong to the
-                    # browser does not keep the instrument session alive.
-                    upstream.send_frame(10, payload)
-        except (ConnectionError, OSError, EOFError, ValueError) as error:
+        def forward_video():
             try:
-                client.send_json({
-                    "type": "status",
-                    "state": "error",
-                    "message": f"RIGOL 实时视频流中断：{error}",
-                })
-            except (ConnectionError, OSError):
-                pass
+                while not self.bridge.stopping.is_set() and not client.closed:
+                    opcode, payload = upstream.read_frame()
+                    if opcode in (1, 2):
+                        client.send_frame(opcode, payload)
+                    elif opcode == 8:
+                        break
+                    elif opcode == 9:
+                        # Reply to the instrument that sent the ping.
+                        upstream.send_frame(10, payload)
+                    elif opcode == 10:
+                        client.send_json({"type": "heartbeat", "state": "ok"})
+            except (ConnectionError, OSError, EOFError, ValueError) as error:
+                logging.info("RIGOL video stream interrupted at %s: %s", scope_ip, error)
+                try:
+                    client.send_json({"type": "status", "state": "error",
+                                      "message": f"RIGOL 实时视频流中断：{error}"})
+                except (ConnectionError, OSError):
+                    pass
+            finally:
+                client.close()
+
+        worker = threading.Thread(target=forward_video, name="rigol-video-relay", daemon=True)
+        worker.start()
+        try:
+            # Read the browser side too, so an explicit disconnect releases
+            # the instrument stream even when the display sends no frames.
+            while not self.bridge.stopping.is_set() and not client.closed:
+                opcode, payload = client.read_frame()
+                if opcode == 8:
+                    break
+                if opcode == 9:
+                    client.send_frame(10, payload)
+                elif opcode == 1:
+                    message = json.loads(payload.decode("utf-8"))
+                    if isinstance(message, dict) and message.get("type") == "heartbeat":
+                        upstream.send_frame(9, b"asc-video-heartbeat")
+        except (ConnectionError, OSError, EOFError, ValueError):
+            pass
         finally:
             self.close_connection = True
             upstream.close()
             client.close()
+            worker.join(timeout=2)
 
 
 class BridgeHttpServer(ThreadingHTTPServer):
@@ -719,6 +1882,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--scope-ip", default=DEFAULT_SCOPE_IP, help="RIGOL oscilloscope IP")
     parser.add_argument("--scope-port", type=int, default=DEFAULT_SCOPE_PORT, help="RIGOL raw SCPI port")
     parser.add_argument("--interval-ms", type=int, default=DEFAULT_INTERVAL_MS, help="Screenshot interval")
+    parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIRECTORY, help="Default local capture directory (default: runs beside scope_bridge.py)")
     parser.add_argument(
         "--allowed-origin",
         action="append",
@@ -774,6 +1938,7 @@ def main() -> int:
         args.interval_ms,
         allowed_origins,
         args.access_key,
+        args.runs_dir,
     )
     worker = threading.Thread(target=bridge.run, name="rigol-scope-poller", daemon=True)
     worker.start()
@@ -795,7 +1960,8 @@ def main() -> int:
         scheme = "ws"
     logging.info(
         "RIGOL bridge ready: %s://%s:%d with /video (MHO5054 H.264), "
-        "/scope (MHO5054 JPG), /generator (DG4102 SCPI) -> scope %s:%d",
+        "/scope (MHO5054 JPG), /scope-control (MHO5054 SCPI), /generator (DG4102 SCPI), "
+        "/supply (SPD3303X SCPI) -> scope %s:%d",
         scheme,
         args.bind,
         args.port,
@@ -804,6 +1970,8 @@ def main() -> int:
     )
     if args.access_key:
         logging.info("Access key authentication is enabled")
+    logging.info("Default scope capture folder on this bridge PC: %s", bridge.runs_directory)
+    logging.info("Scope bridge build: %s", BRIDGE_BUILD)
     logging.info("Open the web page and click Connect Scope for the live H.264 view.")
     try:
         server.serve_forever(poll_interval=0.5)
