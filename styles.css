@@ -875,6 +875,8 @@ h2 {
 .scope-capture-fields { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 9px; margin-top: 10px; }
 .scope-capture-fields label { min-width: 0; font-size: 12px; }
 .scope-capture-fields input { width: 100%; margin-top: 5px; }
+.scope-capture-fields select { width: 100%; margin-top: 5px; }
+#scopeCapture [hidden] { display: none !important; }
 .scope-capture-actions { justify-content: flex-start; margin-top: 10px; }
 #scopeCaptureFolder { overflow-wrap: anywhere; }
 .scope-acquisition-actions { justify-content: flex-start; margin-top: 10px; }

@@ -1,7 +1,7 @@
 'use strict';
 
-const WEB_CONSOLE_BUILD = '20261117-capture-10k';
-const DEFAULT_SCOPE_CAPTURE_FOLDER = 'D:\\时维\\ASC-Web-Console\\runs';
+const WEB_CONSOLE_BUILD = '20261119-ch1-pga-capture';
+const DEFAULT_SCOPE_CAPTURE_FOLDER = 'D:\\ASC-Web-Console\\runs';
 
 const UUIDS = {
   ascService: '41534300-7a6d-4ef9-9c6b-5c5940000001',
@@ -30,6 +30,7 @@ const SCOPE_STREAM_IDLE_MS = 5000;
 const SCOPE_STREAM_WATCHDOG_MS = 250;
 const SCOPE_HEARTBEAT_INTERVAL_MS = 2000;
 const DEFAULT_SCOPE_CHANNEL_SETTINGS = Object.freeze({
+  1: Object.freeze({ scale: 100, scaleUnit: '0.001', offset: -2.7, offsetUnit: '1' }),
   2: Object.freeze({ scale: 100, scaleUnit: '0.001', offset: -2.7, offsetUnit: '1' }),
   3: Object.freeze({ scale: 1, scaleUnit: '1', offset: -250, offsetUnit: '0.001' }),
   4: Object.freeze({ scale: 1, scaleUnit: '1', offset: -2.6, offsetUnit: '1' }),
@@ -124,6 +125,10 @@ const CHANNEL_VTH = Object.freeze({
   maximumMillivolts: 2048,
   stepMillivolts: 8,
 });
+const ANALOG_MONITOR_REGISTERS = Object.freeze([
+  { name: 'GLB_CTRL0', addr: 0x00, mask: 0xe000 }, // TOUT_SEL [15:13]
+  { name: 'GLB_CTRL1', addr: 0x02, mask: 0x0800 }, // T_SAMP_PD [11]
+]);
 
 const FREQUENCY_REGISTERS = Object.freeze([
   { key: 'glbCtrl0', name: 'GLB_CTRL0', addr: 0x00, mask: 0x061d },
@@ -258,6 +263,8 @@ const state = {
     videoParameterSets: {},
     settingsBusy: false,
     captureBusy: false,
+    thresholdBusy: false,
+    analogBusy: false,
     captureDirectory: null,
     captureStatus: null,
     socket: null,
@@ -442,13 +449,35 @@ const LANGUAGE_TEXT_EN = Object.freeze({
   'RIGOL 截图兼容模式': 'RIGOL screenshot compatibility mode',
   '示波器 IP': 'Oscilloscope IP', '截图刷新间隔': 'Screenshot interval', '数据桥地址': 'Data bridge URL',
   '示波器量程与偏移': 'Oscilloscope scale and offset', '读取全部设置': 'Read all settings',
-  '阈值测试记录': 'Threshold test recording', '测试阈值 / 码值': 'Test threshold / code',
+  '阈值测试记录': 'Threshold test recording', '芯片 CH1 阈值': 'Chip CH1 threshold',
+  '读取当前阈值': 'Read current threshold', '设置 CH1 阈值': 'Set CH1 threshold',
+  'CH1–CH4 已填入默认值（CH1 与 CH2 相同），尚未写入仪器。点击应用通道才会生效。':
+    'CH1–CH4 show page defaults (CH1 matches CH2); click Apply channel to send them to the scope.',
+  '保存前自动回读芯片 CH1 阈值并按其 mV 值命名；次数可留空自动编号。判定读取 CH1−CH2 实测差分及 CH3/CH4 脉冲；缺少有效 CH1 波形则不判通过。':
+    'Each save reads the actual chip CH1 threshold and names the run in mV; blank trial numbers auto-increment. Assessment uses measured CH1−CH2 and CH3/CH4 pulses. Invalid CH1 data cannot pass.',
+  '下一个阈值（+8 mV）': 'Next threshold (+8 mV)',
+  '连接芯片后读取实际 CH1 阈值；写入只修改 VTH 位并回读确认。': 'Connect the chip to read its actual CH1 threshold. Writes change VTH bits only and verify readback.',
+  '连接芯片后保存；每次保存自动回读 CH1 阈值，次数可留空。': 'Connect the chip before saving. Each save reads the actual CH1 threshold; trial number may be blank.',
+  '保存前通过 BLE 回读芯片 CH1 实际阈值并据此命名；回读失败则不保存。运行中会先暂停；已暂停也可直接保存。保存已开启模拟通道的完整采集内存数据 CSV、截图和测试信息，保存后保持暂停。次数留空按同阈值最大编号加一；已有记录不会覆盖。保存与判定分开操作；保存完成后可点击“判定最新记录”。判定时 CH3 或 CH4 均可先触发；按 CH2 三角波上升、下降半周期分组，每半周期最多两个同类候选，出现三个或混合两种输出判异常。每组选一个后，相邻差分电压变化相对目标的上、下两个方向的平均绝对偏差均需不超过 30%；多种选法都满足时显示“待复核”。':
+    'Before saving, read the actual chip CH1 threshold over BLE and use it for the folder name; a failed read prevents saving. Stop acquisition if needed, then export complete CSVs, screenshot and metadata. Leave the trial blank for automatic numbering. Saving and assessment are separate. Assessment groups CH3/CH4 pulses by CH2 triangle half-cycle, allows at most two same-output candidates per half-cycle, and checks whether the mean absolute error for each direction is at most 30%. Multiple valid selections require review.',
   '测试次数 x': 'Trial number x', '选择保存文件夹': 'Choose save folder',
   '使用默认 runs 文件夹': 'Use default runs folder', '选择其他保存文件夹': 'Choose another save folder',
-  '暂停并保存当前数据': 'Stop and save current data', '尚未选择保存文件夹': 'No save folder selected',
+  '暂停并保存当前数据': 'Stop and save current data', '暂停、保存并判定': 'Stop, save and assess', '尚未选择保存文件夹': 'No save folder selected',
+  '暂停并保存数据': 'Stop and save data', '按记录名判定': 'Assess named run', '判定最新记录': 'Assess latest run',
+  '已保存记录名': 'Saved run name', '重新判定已有 CSV': 'Reassess saved CSVs',
+  '判定指定数据：在“已保存记录名”填默认 runs 下的文件夹名（例如 32_1），点击“按记录名判定”；也可直接点击“判定最新记录”，自动选取最近保存的完整可判定记录。目标取文件夹名末尾 _次数 之前的 mV 数值（32_1 → 32 mV），不读取上方输入框；只读取 CH2、CH3、CH4 CSV，不访问仪器，也不改原始文件。':
+    'Enter a folder name under the default runs directory (such as 32_1) and click Assess named run, or click Assess latest run to select the newest complete assessable capture. The target comes from the folder name, not the input above. Assessment reads CH2/CH3/CH4 CSVs without contacting instruments or changing source files.',
+  '点击判定后显示脉冲数量及全部相邻差分电压变化。': 'Assessment displays pulse count and every adjacent differential voltage step.',
+  '运行中会先暂停；已暂停也可直接保存，无需先连接 BLE 或实时画面。保存已开启模拟通道的完整采集内存数据 CSV、截图和测试信息，保存后保持暂停。数据量大时会分块写入并显示进度，请勿操作示波器或关闭页面。次数留空按同阈值最大编号加一；已有记录不会覆盖。保存与判定分开操作；保存完成后可点击“判定最新记录”。判定时 CH3 或 CH4 均可先触发；按 CH2 三角波上升、下降半周期分组，每半周期最多两个同类候选，出现三个或混合两种输出判异常。每组选一个后，相邻差分电压变化相对目标的上、下两个方向的平均绝对偏差均需不超过 30%；多种选法都满足时显示“待复核”。':
+    'Saving stops the scope and exports CSVs, screenshot and metadata without assessing. Then assess by name or select the newest complete run. CH3 or CH4 can pulse first; each CH2 triangle half-cycle allows up to two same-output candidates. Three pulses or mixed output types in one half-cycle fail. Mean absolute error in each direction must be at most 30%; multiple valid choices require review.',
+  '要复查旧数据，在“已保存记录名”填默认 runs 下的文件夹名（例如 32_1），点击“重新判定已有 CSV”。判定目标直接取文件夹名末尾 _次数 之前的 mV 数值（32_1 → 32 mV），不读取上方输入框；只读取 CH2、CH3、CH4 CSV，不访问仪器，也不改原始文件。':
+    'To reassess an earlier run, enter its default-runs folder name (for example 32_1) and click Reassess saved CSVs. The mV target comes from the folder prefix before the final trial suffix (32_1 means 32 mV), not the input above. This only reads CH2, CH3 and CH4 CSVs and does not contact instruments or change source files.',
+  '保存后显示脉冲数量及全部相邻阈值差判定。': 'After saving, show pulse count and all consecutive threshold differences.',
   '填写阈值后保存；阈值与次数均无默认值。': 'Enter a threshold to save. Threshold and trial number have no defaults.',
   '运行中会先暂停；已暂停也可直接保存，无需先连接 BLE 或实时画面。保存已开启模拟通道的完整采集内存数据 CSV、截图和测试信息，保存后保持暂停。数据量大时会分块写入并显示进度，请勿操作示波器或关闭页面。次数留空按同阈值最大编号加一；已有记录不会覆盖。阈值仅用于命名。':
     'Stops acquisition if running; an already stopped scope can be saved directly without BLE or live video. Saves the full acquired memory of enabled analog channels as CSV, with a screenshot and test metadata. The scope remains stopped. Large records stream to disk with progress; keep this page open and do not operate the scope. Blank trial uses the highest number for the same threshold plus one. Existing records are not overwritten. The threshold is a label only.',
+  '运行中会先暂停；已暂停也可直接保存，无需先连接 BLE 或实时画面。保存已开启模拟通道的完整采集内存数据 CSV、截图和测试信息，保存后保持暂停。数据量大时会分块写入并显示进度，请勿操作示波器或关闭页面。次数留空按同阈值最大编号加一；已有记录不会覆盖。默认 runs 模式下，输入正数 mV 阈值（如 32 或 32mV）会自动判定：CH3 或 CH4 均可先触发；按 CH2 三角波上升、下降半周期分组，每半周期最多两个同类候选，出现三个或混合两种输出判异常。每组选一个后，相邻电压差相对目标的上、下两个方向的平均绝对偏差均需不超过 30%；多种选法都满足时显示“待复核”。其他码值仅作文件名，不判定。':
+    'Saving stops the scope and exports full CSVs, screenshot and metadata. In the default runs folder, a positive mV target accepts either CH3 or CH4 first. Events are grouped by rising and falling CH2 triangle half-cycles. Each half-cycle may have up to two same-output candidates; three or mixed output types are a fault. One event is chosen per group. Mean absolute error in each direction must be at most 30%. Multiple valid choices require review. Other labels are filenames only.',
   'CH1–CH4 的垂直量程与偏移独立；主时基由所有通道共用，无法按通道分别设置。':
     'CH1–CH4 have independent vertical scales and offsets. The main timebase is shared by all channels and cannot be set separately for each channel.',
   '通道': 'Channel', '垂直量程（每格）': 'Vertical scale (per division)',
@@ -652,7 +681,7 @@ function textNodeCanBeLocalized(node) {
   const tagName = node.parentElement?.tagName;
   // These fields render their own bilingual status; paths and labels are data
   // and must retain Chinese characters even when the UI language is English.
-  if (node.parentElement?.closest('#scopeCaptureFolder, #scopeCaptureStatus, #scopeAcquisitionStatus, #instrumentsOffStatus, #scopeConnectionStatus')) return false;
+  if (node.parentElement?.closest('#scopeCaptureFolder, #scopeCaptureStatus, #scopeChipThresholdStatus, #scopeAcquisitionStatus, #instrumentsOffStatus, #scopeConnectionStatus')) return false;
   return tagName !== 'SCRIPT' && tagName !== 'STYLE' && tagName !== 'PRE';
 }
 
@@ -794,6 +823,10 @@ function setConnected(connected) {
   syncScopeControls();
   syncSupplyControls();
   syncInstrumentsOffControls();
+  syncChipThresholdControls();
+  syncScopeCaptureControls();
+  if (!connected) setChipThresholdStatus('芯片 BLE 未连接；保存前需连接并回读 CH1 实际阈值。',
+    'Chip BLE disconnected; connect and read the actual CH1 threshold before saving.');
 }
 
 function setRuntimeItem(id, value, level = 'ok') {
@@ -1414,7 +1447,8 @@ function resetAutomationUi() {
 function syncAutomationControls() {
   const button = $('autoRunBtn');
   if (!button) return;
-  button.disabled = !state.bluetoothReady || state.autoTest.running || state.instrumentsOffBusy;
+  button.disabled = !state.bluetoothReady || state.autoTest.running || state.scope.captureBusy || state.scope.analogBusy
+    || state.scope.thresholdBusy || state.instrumentsOffBusy;
   syncInstrumentsOffControls();
   button.textContent = state.autoTest.running
     ? '自动执行中…'
@@ -1434,12 +1468,13 @@ function blockAutoStepsAfter(step) {
 }
 
 async function runAutomatedWorkflow() {
-  if (state.autoTest.running) return;
+  if (state.autoTest.running || state.scope.captureBusy || state.scope.thresholdBusy || state.scope.analogBusy) return;
   if (!state.bluetoothReady) {
     throw new Error('网页蓝牙不可用：请通过 HTTPS 或 localhost 使用 Chrome/Edge 打开页面');
   }
 
   state.autoTest.running = true;
+  syncScopeSettingsControls();
   state.autoTest.currentStep = 'connect';
   resetAutomationUi();
   syncAutomationControls();
@@ -1536,6 +1571,7 @@ async function runAutomatedWorkflow() {
     state.autoTest.running = false;
     state.autoTest.currentStep = null;
     syncAutomationControls();
+    syncScopeSettingsControls();
   }
 }
 
@@ -1636,7 +1672,7 @@ function localizeScopeSettingsAttributes() {
 }
 
 function syncScopeSettingsControls() {
-  const busy = state.scope.settingsBusy || state.scope.captureBusy || state.instrumentsOffBusy;
+  const busy = state.scope.settingsBusy || state.scope.captureBusy || state.scope.thresholdBusy || state.scope.analogBusy || state.autoTest.running || state.instrumentsOffBusy;
   for (const control of $('scopeSettings').querySelectorAll('button, input, select')) control.disabled = busy;
   $('scopeSettings').setAttribute('aria-busy', String(busy));
   for (const control of $('scopeAcquisition').querySelectorAll('button, input, select')) control.disabled = busy;
@@ -1648,6 +1684,7 @@ function syncScopeSettingsControls() {
   for (const id of ['scopeInstrumentIp', 'scopeStreamUrl', 'scopeAccessKey']) $(id).disabled = busy || Boolean(socketReady);
   $('scopeConnectBtn').disabled = busy || !['video', 'websocket'].includes(state.scope.source);
   syncScopeCaptureControls();
+  syncChipThresholdControls();
   syncInstrumentsOffControls();
 }
 
@@ -1671,7 +1708,11 @@ async function updateScopeAcquisition(action) {
     const command = { type: action, ip: normalizedScopeIp(), port: DEFAULT_SCOPE_PORT };
     if (['run-stop', 'single'].includes(action)) {
       const points = $('scopeAcquisitionPoints').value;
-      if (points !== 'preserve') {
+      if (points === 'four-cycles') {
+        command.fourCycleCapture = true;
+      } else if (points === 'sample-rate-50m') {
+        command.exactSampleRate = 50000000;
+      } else if (points !== 'preserve') {
         if (!['10000', '100000', '1000000'].includes(points)) throw new Error('Invalid acquisition point count');
         command.memoryDepth = Number(points);
       }
@@ -1692,13 +1733,20 @@ async function updateScopeAcquisition(action) {
     if (started && command.memoryDepth !== undefined && acquisition.memoryDepth !== command.memoryDepth) {
       throw new Error(scopeSettingsText('新采集点数未回读确认，请更新并重启数据桥。', 'New acquisition point count was not verified. Update and restart the bridge.'));
     }
+    if (started && command.exactSampleRate && acquisition.sampleRate !== command.exactSampleRate) {
+      throw new Error(scopeSettingsText('实际采样率不是严格 50 MSa/s；请检查仪器设置。', 'Actual sample rate is not exactly 50 MSa/s; inspect the scope.'));
+    }
     const labels = { STOP: ['已暂停', 'Stopped'], WAIT: ['等待触发', 'Waiting for trigger'],
       RUN: ['正在采集', 'Acquiring'], AUTO: ['自动采集', 'Auto acquiring'], TD: ['已触发', 'Triggered'] };
     const single = action === 'single';
+    const rateZh = Number.isFinite(acquisition.sampleRate) ? '实际采样率 ' + (acquisition.sampleRate / 1e6).toFixed(1) + ' MSa/s。' : '';
+    const rateEn = Number.isFinite(acquisition.sampleRate) ? 'Actual sample rate ' + (acquisition.sampleRate / 1e6).toFixed(1) + ' MSa/s. ' : '';
     setScopeAcquisitionStatus(
       `${single ? 'Single 单次触发已设置；' : ''}当前回读：${labels[status][0]}（${status}）。${started && acquisition.memoryDepth ? `新采集每通道 ${acquisition.memoryDepth} 点，已回读确认。` : ''}${single && status !== 'STOP' ? '等待满足触发条件后自动停止，可点击读取采集状态刷新。' : '状态为本次回读结果，可点击读取采集状态刷新。'}`,
       `${single ? 'Single trigger armed; ' : ''}readback: ${labels[status][1]} (${status}). ${started && acquisition.memoryDepth ? `Verified ${acquisition.memoryDepth} points per channel for the new acquisition. ` : ''}${single && status !== 'STOP' ? 'Stops after the trigger condition is met. Read status to refresh.' : 'This is a status sample. Read status to refresh.'}`, 'pass',
     );
+    setScopeAcquisitionStatus(state.scope.acquisitionStatus.zh + rateZh,
+      state.scope.acquisitionStatus.en + rateEn, 'pass');
     log(`Scope acquisition ${action}: ${status}`);
   } catch (error) {
     setScopeAcquisitionStatus(
@@ -1789,7 +1837,7 @@ async function sendScopeSettingsCommand(command, onCapture) {
       ) : scopeSettingsText(
       '示波器设置操作超时；写入可能已生效，请读取全部设置确认，并检查 IP、网络和桥程序版本',
       'Scope settings timed out; a write may have taken effect. Read all settings to confirm and check the IP, network, and bridge version.',
-      ))), command.type === 'capture-save' ? 120000 : 20000);
+      ))), command.type === 'capture-save' || command.type === 'capture-assess' ? 120000 : 20000);
     };
     armTimeout();
     socket.addEventListener('open', () => socket.send(JSON.stringify(command)));
@@ -1897,7 +1945,7 @@ async function updateScopeSettings(action, channel) {
 }
 
 function localizeScopeCapture() {
-  $('scopeCaptureThreshold').placeholder = scopeSettingsText('必填，例如 32mV 或 0x04', 'Required, e.g. 32mV or 0x04');
+  $('scopeReanalyzeName').placeholder = scopeSettingsText('例如 32_1', 'e.g. 32_1');
   $('scopeCaptureTrial').placeholder = scopeSettingsText('留空自动编号', 'Blank = automatic');
   if (state.scope.captureDirectory) {
     $('scopeCaptureFolder').textContent = scopeSettingsText('保存文件夹：', 'Save folder: ') + state.scope.captureDirectory.name;
@@ -1909,17 +1957,146 @@ function localizeScopeCapture() {
     $('scopeCaptureStatus').textContent = scopeSettingsText(zh, en);
     $('scopeCaptureStatus').className = `scope-settings-status ${level}`;
   }
+  const assessment = state.scope.lastPulseAssessment;
+  if (assessment) showPulseAssessment(assessment);
+  updateScopeCaptureType();
 }
 
+function updateScopeCaptureType() {
+  const type = $('scopeCaptureType').value;
+  const locked = state.scope.captureBusy || state.scope.settingsBusy || state.scope.thresholdBusy || state.scope.analogBusy || state.autoTest.running || state.instrumentsOffBusy;
+  if (['latency', 'pga'].includes(type) && state.scope.captureDirectory) {
+    state.scope.captureDirectory = null;
+    $('scopeCaptureFolder').textContent = scopeSettingsText('默认保存文件夹（数据桥所在电脑）：', 'Default save folder (bridge PC): ') + DEFAULT_SCOPE_CAPTURE_FOLDER;
+  }
+  $('scopeCaptureFolderBtn').disabled = ['latency', 'pga'].includes(type) || locked;
+  $('scopeLatencyOptions').hidden = type !== 'latency';
+  $('scopePulseVerdict').hidden = type !== 'threshold';
+  $('scopeLatencyResult').hidden = type !== 'latency';
+  $('scopeAssessLatestBtn').hidden = type !== 'threshold';
+  $('scopeReanalyzeBtn').hidden = type === 'demo' || type === 'pga';
+  $('scopeReanalyzeBtn').textContent = type === 'latency'
+    ? scopeSettingsText('按记录名计算延时', 'Analyze latency by run name')
+    : scopeSettingsText('按记录名判定', 'Assess by run name');
+  $('scopeReanalyzeName').disabled = type === 'demo' || type === 'pga' || locked;
+  $('scopeReanalyzeName').placeholder = type === 'latency' ? '例如 latency_2p5MHz_2Vpp_1248mV_1' : type === 'threshold' ? '例如 32_1' : '此模式无需判定';
+  $('scopeCaptureHelp').textContent = type === 'threshold'
+    ? scopeSettingsText('阈值测试按“阈值mV_次数”命名，例如 32_1；延时记录包含频率、幅值和下降幅度门槛。保存前回读芯片 CH1 阈值，判定使用 CH1−CH2 差分与 CH3/CH4 脉冲。',
+        'Threshold mode reads chip CH1 threshold, names the run mV_trial, and assesses CH1−CH2 and CH3/CH4 pulses.')
+    : type === 'pga'
+      ? scopeSettingsText('PGA 观察保存前回读芯片 CH1 增益、TOUT_SEL=101b 和 T_SAMP_PD=1；文件夹按 pga_CH1_G档位_频率_幅值_次数 命名，例如 pga_CH1_G3_0p01MHz_0p1Vpp_1。频率和幅值取发生器实际回读，保存示波器已开启通道的完整波形；VOUT 为 VDIFF 监控节点，不自动计算绝对增益。',
+          'PGA capture reads back chip CH1 gain, TOUT_SEL=101b and T_SAMP_PD=1. Folder names include gain code, actual generator frequency/Vpp and trial, e.g. pga_CH1_G3_0p01MHz_0p1Vpp_1. Saves enabled scope channels; VOUT is a VDIFF monitor, not a calibrated PGA output.')
+    : type === 'demo'
+      ? scopeSettingsText('输出演示按 demo_次数命名，例如 demo_1；保存所有已启用通道和信号发生器实际设置，不作阈值或延时合格判定。',
+          'Output demo saves enabled channels and actual generator settings without a pass/fail verdict.')
+      : scopeSettingsText('延时记录按 latency_次数命名，例如 latency_2p5MHz_2Vpp_1248mV_1；四路文件为 latency_1_CH1.csv 至 CH4.csv，与阈值记录分开。CH1/CH2 为输入差分正/负，CH3/CH4 为输出差分脉冲正/负。保存四路完整 CSV、设定值和发生器回读值；CH1−CH2 相对稳定高电平下降达到所设幅度门槛开始计时，CH3−CH4 达到相对脉冲前基线的稳定峰值 50% 结束。2.5 MHz 周期 400 ns，须先设置足够高的采样率（算法至少要求 100 MSa/s）并采满 5 周期；四周期 10 MSa/s 预设不适用。保存本身不改变采集设置；无合格限。',
+          'Latency folders include frequency, Vpp and threshold, e.g. latency_2p5MHz_2Vpp_1248mV_1. CH1/CH2 input differential +/−; CH3/CH4 output pulse differential +/−. Saves full four-channel CSVs, entered settings, and generator readback. Time from CH1−CH2 falling by the set amplitude to 50% of stable CH3−CH4 pulse level relative to baseline. At 2.5 MHz, use at least 100 MSa/s and capture five cycles; the 10 MSa/s preset is insufficient. Save does not change acquisition settings. No pass/fail limit.');
+}
+
+function showLatencyAnalysis(analysis) {
+  const node = $('scopeLatencyResult');
+  if (!analysis || analysis.status !== 'measured') {
+    if (analysis?.reason === 'Input differential falling swing does not reach the set amplitude threshold'
+        && Number.isFinite(analysis.inputLowVolts) && Number.isFinite(analysis.inputHighVolts)) {
+      const threshold = analysis.latencySettings?.thresholdMillivolts;
+      const low = analysis.inputLowVolts.toFixed(3);
+      const high = analysis.inputHighVolts.toFixed(3);
+      const rate = Number.isFinite(analysis.recordedSampleRate)
+        ? (analysis.recordedSampleRate / 1e9).toFixed(3) + ' GSa/s' : 'unknown';
+      node.textContent = scopeSettingsText(
+        '四路波形已保存，实际采样率 ' + rate + '。CH1−CH2 稳定低/高电平约 ' + low + '/' + high
+          + ' V；下降幅度约 ' + ((analysis.inputHighVolts - analysis.inputLowVolts) * 1000).toFixed(0)
+          + ' mV，未可靠达到设定的 ' + threshold + ' mV 幅度门槛。请核对波形、接线和探头。',
+        'Four traces saved at ' + rate + '. CH1−CH2 stable low/high levels are about ' + low + '/' + high
+          + ' V; falling swing is about ' + ((analysis.inputHighVolts - analysis.inputLowVolts) * 1000).toFixed(0)
+          + ' mV and does not reliably reach the ' + threshold + ' mV amplitude threshold. Check wiring and probes.',
+      );
+    } else {
+      node.textContent = scopeSettingsText('延时数据不足：', 'Latency insufficient: ') + (analysis?.reason || 'unknown');
+    }
+    node.className = 'scope-settings-status warn';
+    return;
+  }
+  const settings = analysis.latencySettings;
+  const actual = analysis.generatorChannel;
+  const delayNs = (analysis.medianSeconds * 1e9).toFixed(2);
+  const intervalNs = (analysis.sampleIntervalSeconds * 1e9).toFixed(2);
+  const events = analysis.events || [];
+  const inputHigh = events.length ? (events.reduce((sum, event) => sum + event.inputHighLevelVolts, 0) / events.length).toFixed(3) : '—';
+  const outputStable = events.length ? (events.reduce((sum, event) => sum + event.outputStableVolts, 0) / events.length).toFixed(3) : '—';
+  node.textContent = scopeSettingsText(
+    `延时中位数 ${delayNs} ns（${analysis.matchedPulses}/${analysis.inputFallingCrossings} 次）；CH1−CH2 从持续稳定高平台下降 ${settings.thresholdMillivolts} mV（忽略尖峰） → CH3−CH4 持续稳定脉冲平台的 50%。本次输入稳定高平台均值 ${inputHigh} V、输出稳定平台均值 ${outputStable} V。设定 ${settings.frequencyHz / 1e6} MHz、${settings.amplitudeVpp} Vpp；发生器回读 ${actual.frequencyHz / 1e6} MHz、${actual.amplitudeVpp} Vpp；采样间隔 ${intervalNs} ns。探头/线缆偏差未校准。`,
+    `Median delay ${delayNs} ns (${analysis.matchedPulses}/${analysis.inputFallingCrossings} pulses); CH1−CH2 falls by ${settings.thresholdMillivolts} mV from its sustained high plateau, excluding spikes → CH3−CH4 reaches 50% sustained pulse plateau. Mean input high plateau ${inputHigh} V and output stable plateau ${outputStable} V. Set ${settings.frequencyHz / 1e6} MHz, ${settings.amplitudeVpp} Vpp; generator readback ${actual.frequencyHz / 1e6} MHz, ${actual.amplitudeVpp} Vpp; sample interval ${intervalNs} ns. Probe/cable skew uncalibrated.`
+  );
+  node.className = 'scope-settings-status idle';
+}
 function setScopeCaptureStatus(zh, en, level = 'idle') {
   state.scope.captureStatus = { zh, en, level };
   localizeScopeCapture();
 }
 
+function showPulseAssessment(assessment) {
+  state.scope.lastPulseAssessment = assessment;
+  const node = $('scopePulseVerdict');
+  if (!assessment) {
+    node.textContent = scopeSettingsText('未收到脉冲判定；请更新并重启数据桥。', 'No pulse assessment returned; update and restart the bridge.');
+    node.className = 'scope-settings-status warn';
+    return;
+  }
+  const status = assessment.status === 'pass' ? 'OK' : assessment.status === 'fail' ? 'FAIL' : '待复核';
+  const averages = assessment.triggerAverages;
+  const upper = averages?.upper;
+  const lower = averages?.lower;
+  const count = assessment.status === 'pass' && Array.isArray(assessment.selectedEvents)
+    ? assessment.selectedEvents.length : assessment.assessedEventCount ?? 0;
+  const directional = assessment.directionalSteps || {};
+  const thresholdStep = (item) => {
+    const value = directional['CH' + item?.channel]?.meanStepMillivolts;
+    return Number.isFinite(value) ? value.toFixed(2) + ' mV' : '—';
+  };
+  const stepCount = (item) => directional['CH' + item?.channel]?.count ?? 0;
+  const overall = Number.isFinite(assessment.meanStepMillivolts)
+    ? assessment.meanStepMillivolts.toFixed(2) + ' mV' : '—';
+  const upperError = directional['CH' + upper?.channel]?.meanAbsoluteErrorPercent;
+  const lowerError = directional['CH' + lower?.channel]?.meanAbsoluteErrorPercent;
+  const errorZh = Number.isFinite(upperError) && Number.isFinite(lowerError)
+    ? '原因：上平均偏差 ' + upperError.toFixed(1) + '%，下平均偏差 ' + lowerError.toFixed(1) + '%（各限 30%）。'
+    : '原因：' + (assessment.reason || '无法确认触发脉冲。');
+  const errorEn = Number.isFinite(upperError) && Number.isFinite(lowerError)
+    ? 'Reason: upper mean error ' + upperError.toFixed(1) + '%, lower ' + lowerError.toFixed(1) + '% (30% limit each).'
+    : 'Reason: ' + (assessment.reason || 'Could not confirm trigger pulses.');
+  const zh = '判定 ' + status + '：共 ' + count + ' 个；上 CH' + (upper?.channel ?? '—')
+    + ' ' + (upper?.count ?? 0) + ' 个，所需差分变化平均 ' + thresholdStep(upper)
+    + '（' + stepCount(upper) + ' 次可算）'
+    + '；下 CH' + (lower?.channel ?? '—') + ' ' + (lower?.count ?? 0)
+    + ' 个，所需差分变化平均 ' + thresholdStep(lower)
+    + '（' + stepCount(lower) + ' 次可算）；总体平均 ' + overall
+    + (assessment.status === 'pass' ? '。' : '。' + errorZh);
+  const en = 'Verdict ' + status + ': ' + count + ' pulses; upper CH' + (upper?.channel ?? '—')
+    + ' ' + (upper?.count ?? 0) + ', mean differential change ' + thresholdStep(upper)
+    + ' (' + stepCount(upper) + ' paired)'
+    + '; lower CH' + (lower?.channel ?? '—') + ' ' + (lower?.count ?? 0)
+    + ', mean differential change ' + thresholdStep(lower)
+    + ' (' + stepCount(lower) + ' paired); overall mean ' + overall
+    + (assessment.status === 'pass' ? '.' : '. ' + errorEn);
+  node.textContent = scopeSettingsText(zh, en);
+  node.className = 'scope-settings-status ' + (assessment.status === 'pass' ? 'pass' : assessment.status === 'fail' ? 'fail' : 'warn');
+}
+
 function syncScopeCaptureControls() {
-  const busy = state.scope.captureBusy || state.scope.settingsBusy || state.instrumentsOffBusy;
-  for (const control of $('scopeCapture').querySelectorAll('button, input')) control.disabled = busy;
+  const busy = state.scope.captureBusy || state.scope.settingsBusy || state.scope.thresholdBusy || state.scope.analogBusy || state.autoTest.running || state.instrumentsOffBusy;
+  for (const control of $('scopeCapture').querySelectorAll('button, input, select')) control.disabled = busy;
+  $('scopeCaptureSaveBtn').disabled = busy || (['threshold', 'pga'].includes($('scopeCaptureType').value) && (!state.server?.connected || !state.chars.regReq));
+  syncScopeAnalogControls();
+  if (!busy) updateScopeCaptureType();
   $('scopeCapture').setAttribute('aria-busy', String(state.scope.captureBusy));
+}
+
+function syncScopeAnalogControls() {
+  const busy = state.scope.captureBusy || state.scope.settingsBusy || state.scope.thresholdBusy
+    || state.scope.analogBusy || state.autoTest.running || state.instrumentsOffBusy;
+  const enabled = !busy && Boolean(state.server?.connected && state.chars.regReq);
+  for (const control of $('scopeAnalogMonitor').querySelectorAll('button, select')) control.disabled = !enabled;
 }
 
 async function chooseScopeCaptureDirectory() {
@@ -1933,19 +2110,196 @@ async function chooseScopeCaptureDirectory() {
   return directory;
 }
 
-function scopeCaptureNaming() {
-  const threshold = $('scopeCaptureThreshold').value.trim();
-  if (!threshold || threshold.length > 80 || /[<>:"/\\|?*\x00-\x1f]/u.test(threshold) || /[. ]$/.test(threshold) || /^\.+$/.test(threshold)) {
-    throw new Error(scopeSettingsText(
-      '请填写阈值 / 码值，且不要包含文件名非法字符。',
-      'Enter a threshold / code without invalid filename characters.',
-    ));
+function scopeCaptureNaming(thresholdMillivolts, type = 'threshold') {
+  if (type === 'threshold' && (!Number.isInteger(thresholdMillivolts) || thresholdMillivolts < CHANNEL_VTH.minimumMillivolts
+      || thresholdMillivolts > CHANNEL_VTH.maximumMillivolts
+      || thresholdMillivolts % CHANNEL_VTH.stepMillivolts !== 0)) {
+    throw new Error(scopeSettingsText('芯片 CH1 阈值回读无效。', 'Invalid chip CH1 threshold readback.'));
   }
   const text = $('scopeCaptureTrial').value.trim();
   if (text && (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text)) || Number(text) < 1 || Number(text) > 999999)) {
     throw new Error(scopeSettingsText('测试次数须为 1–999999 的整数，或留空自动编号。', 'Trial number must be an integer from 1 to 999999, or blank for automatic numbering.'));
   }
-  return { threshold, trial: text ? Number(text) : null };
+  return { threshold: type === 'threshold' ? String(thresholdMillivolts) : type, trial: text ? Number(text) : null };
+}
+
+function setScopeAnalogStatus(message, level = 'idle') {
+  const node = $('scopeAnalogStatus');
+  node.textContent = message;
+  node.className = `scope-settings-status ${level}`;
+}
+
+async function readScopeAnalogMonitor({ internal = false } = {}) {
+  if (!state.server?.connected || !state.chars.regReq) throw new Error('请先连接芯片 BLE。');
+  if (!internal && (state.scope.captureBusy || state.scope.thresholdBusy || state.scope.settingsBusy || state.scope.analogBusy || state.autoTest.running || state.instrumentsOffBusy)) {
+    throw new Error('当前有测试或保存任务，请等待完成。');
+  }
+  setScopeAnalogStatus('正在读取 GLB_CTRL0 / GLB_CTRL1…', 'running');
+  const values = [];
+  for (const register of ANALOG_MONITOR_REGISTERS) {
+    const response = await sendRegReq({ target: 1, op: REG.READ, width: 2, addr: register.addr, value: 0, mask: 0xffff });
+    if (response.status !== REG.OK) throw new Error(`${register.name} 读取失败：${regStatusName(response.status)}`);
+    values.push(response.value);
+  }
+  const tout = (values[0] >>> 13) & 7;
+  const samplePd = (values[1] >>> 11) & 1;
+  $('scopeToutSelect').value = String(tout);
+  $('scopeSamplePd').value = String(samplePd);
+  setScopeAnalogStatus(`已回读：TOUT_SEL=${tout.toString(2).padStart(3, '0')}b，T_SAMP_PD=${samplePd}；GLB_CTRL0=${hex(values[0], 4)}，GLB_CTRL1=${hex(values[1], 4)}。`
+    + (tout !== 0 && tout !== 5 ? ' 当前为其他通道的只读选项；应用前请明确选择关闭或通道1。' : ''), 'pass');
+  return { tout, samplePd, values };
+}
+
+async function readPgaCaptureSettings() {
+  if (!state.server?.connected || !state.chars.regReq) {
+    throw new Error('PGA 保存前请先连接芯片 BLE。');
+  }
+  const ctrl = await sendRegReq({ target: 1, op: REG.READ, width: 2,
+    addr: CHANNEL_REGISTERS[1][0].addr, value: 0, mask: 0xffff });
+  if (ctrl.status !== REG.OK || !Number.isInteger(ctrl.value)) {
+    throw new Error('无法回读芯片 CH1_CTRL；未保存 PGA 记录。');
+  }
+  const gainCode = (ctrl.value >>> 2) & 15;
+  const enabled = Boolean(ctrl.value & 1);
+  const monitor = await readScopeAnalogMonitor({ internal: true });
+  if (!enabled || monitor.tout !== 5 || monitor.samplePd !== 1) {
+    throw new Error('PGA 保存要求芯片 CH1 已使能、TOUT_SEL=101b、T_SAMP_PD=1；请先写入并回读。');
+  }
+  return { chipChannel: 1, gainCode, channelEnabled: enabled,
+    toutSelect: monitor.tout, samplePd: monitor.samplePd,
+    ch1CtrlReadback: ctrl.value, glbCtrl0Readback: monitor.values[0],
+    glbCtrl1Readback: monitor.values[1], readAt: new Date().toISOString(),
+    outputNode: 'VOUT/VDIFF monitor',
+    note: 'VOUT is an internal VDIFF monitor, not a calibrated PGA output.' };
+}
+
+function setScopePgaStatus(message, level = 'idle') {
+  $('scopePgaStatus').textContent = message;
+  $('scopePgaStatus').className = 'scope-settings-status ' + level;
+}
+
+async function readScopePgaGain({ internal = false } = {}) {
+  if (!state.server?.connected || !state.chars.regReq) throw new Error('请先连接芯片 BLE。');
+  if (!internal && (state.scope.captureBusy || state.scope.settingsBusy || state.scope.thresholdBusy
+      || state.scope.analogBusy || state.autoTest.running || state.instrumentsOffBusy)) {
+    throw new Error('当前有测试或保存任务，请等待完成。');
+  }
+  const response = await sendRegReq({ target: 1, op: REG.READ, width: 2,
+    addr: CHANNEL_REGISTERS[1][0].addr, value: 0, mask: 0xffff });
+  if (response.status !== REG.OK || !Number.isInteger(response.value)) throw new Error('CH1_CTRL 回读失败。');
+  const gainCode = (response.value >>> 2) & 15;
+  $('scopePgaGainSelect').value = String(gainCode);
+  $('ch1PgaGain').value = String(gainCode);
+  renderChannelRegisterPlan(1);
+  setScopePgaStatus('芯片 CH1 PGA_GAIN 回读：0x' + gainCode.toString(16).toUpperCase()
+    + '；CH1_CTRL=' + hex(response.value, 4) + '。', 'pass');
+  return gainCode;
+}
+
+async function applyScopePgaGain() {
+  if (!state.server?.connected || !state.chars.regReq) throw new Error('请先连接芯片 BLE。');
+  if (state.scope.captureBusy || state.scope.settingsBusy || state.scope.thresholdBusy
+      || state.scope.analogBusy || state.autoTest.running || state.instrumentsOffBusy) {
+    throw new Error('当前有测试或保存任务，请等待完成。');
+  }
+  const code = Number($('scopePgaGainSelect').value);
+  if (!Number.isInteger(code) || code < 0 || code > 15) throw new Error('无效的 PGA_GAIN 档位。');
+  state.scope.analogBusy = true;
+  syncScopeSettingsControls();
+  syncAutomationControls();
+  syncChipThresholdControls();
+  setScopePgaStatus('正在仅写入 CH1_CTRL[5:2] 并回读…', 'running');
+  try {
+    const response = await sendRegReq({ target: 1, op: REG.UPDATE_BITS, width: 2,
+      addr: CHANNEL_REGISTERS[1][0].addr, value: code << 2, mask: 0x003c });
+    if (response.status !== REG.OK) throw new Error('CH1 PGA_GAIN 写入失败：' + regStatusName(response.status));
+    const actual = await readScopePgaGain({ internal: true });
+    if (actual !== code) throw new Error('CH1 PGA_GAIN 回读不一致。');
+    setScopePgaStatus('已应用并验证 CH1 PGA_GAIN=0x' + code.toString(16).toUpperCase()
+      + '。示波器 VOUT 波形需根据实际输入和监控模式观察。', 'pass');
+  } catch (error) {
+    setScopePgaStatus('CH1 PGA 设置失败：' + error.message, 'fail');
+    throw error;
+  } finally {
+    state.scope.analogBusy = false;
+    syncScopeSettingsControls();
+    syncAutomationControls();
+    syncChipThresholdControls();
+  }
+}
+
+async function applyScopeAnalogMonitor() {
+  if (!state.server?.connected || !state.chars.regReq) throw new Error('请先连接芯片 BLE。');
+  if (state.scope.captureBusy || state.scope.thresholdBusy || state.scope.settingsBusy || state.scope.analogBusy || state.autoTest.running || state.instrumentsOffBusy) {
+    throw new Error('当前有测试或保存任务，请等待完成。');
+  }
+  const tout = Number($('scopeToutSelect').value);
+  const samplePd = Number($('scopeSamplePd').value);
+  if (![0, 5].includes(tout) || ![0, 1].includes(samplePd)) throw new Error('无效的模拟监控模式。');
+  state.scope.analogBusy = true;
+  syncScopeSettingsControls();
+  syncAutomationControls();
+  syncChipThresholdControls();
+  setScopeAnalogStatus('正在掩码写入并回读两项位域…', 'running');
+  try {
+    for (const [register, value] of [
+      [ANALOG_MONITOR_REGISTERS[0], tout << 13],
+      [ANALOG_MONITOR_REGISTERS[1], samplePd << 11],
+    ]) {
+      const response = await sendRegReq({ target: 1, op: REG.UPDATE_BITS, width: 2, addr: register.addr, value, mask: register.mask });
+      if (response.status !== REG.OK) throw new Error(`${register.name} 写入失败：${regStatusName(response.status)}；请重新读取实际状态。`);
+    }
+    const actual = await readScopeAnalogMonitor({ internal: true });
+    if (actual.tout !== tout || actual.samplePd !== samplePd) throw new Error('模拟监控位域回读不一致。');
+    setScopeAnalogStatus(`已应用并验证：TOUT_SEL=${tout.toString(2).padStart(3, '0')}b，T_SAMP_PD=${samplePd}。`
+      + (samplePd ? ' VOUT 可连续观察输入变化，正常采样被抑制。' : ' 已恢复正常采样。'), 'pass');
+  } catch (error) {
+    setScopeAnalogStatus(`监控模式设置失败：${error.message} 请重新读取实际状态。`, 'fail');
+    throw error;
+  } finally {
+    state.scope.analogBusy = false;
+    syncScopeSettingsControls();
+    syncAutomationControls();
+    syncChipThresholdControls();
+  }
+}
+
+async function reassessSavedScopeCsv(latest = false) {
+  if (state.scope.captureBusy || state.scope.settingsBusy || state.instrumentsOffBusy) return;
+  const baseName = $('scopeReanalyzeName').value.trim();
+  const latency = $('scopeCaptureType').value === 'latency';
+  if (latency && latest) return;
+  if (!latest && (!/^[A-Za-z0-9._-]{1,90}$/.test(baseName) || baseName === '.' || baseName === '..')) {
+    setScopeCaptureStatus('请填写已保存的记录名，例如 32_1。', 'Enter a saved run name, e.g. 32_1.', 'fail');
+    return;
+  }
+  try {
+    state.scope.captureBusy = true;
+    state.scope.lastPulseAssessment = null;
+    $('scopePulseVerdict').textContent = scopeSettingsText('正在重新判定…', 'Reassessing…');
+    $('scopePulseVerdict').className = 'scope-settings-status running';
+    syncScopeCaptureControls();
+    setScopeCaptureStatus('正在读取已保存 CSV 并重新判定…', 'Reading saved CSVs and reassessing…', 'running');
+    const response = await sendScopeSettingsCommand(latency
+      ? { type: 'latency-assess', protocol: 1, baseName }
+      : latest
+      ? { type: 'capture-assess', protocol: 1, latest: true }
+      : { type: 'capture-assess', protocol: 1, baseName });
+    $('scopeReanalyzeName').value = response.baseName;
+    if (latency) showLatencyAnalysis(response.latencyAnalysis);
+    else showPulseAssessment(response.assessment);
+    setScopeCaptureStatus(latency ? '已计算记录 ' + response.baseName + '。' : '已判定记录 ' + response.baseName + '。',
+      latency ? 'Analyzed saved run ' + response.baseName + '.' : 'Assessed saved run ' + response.baseName + '.',
+      latency && response.latencyAnalysis?.status !== 'measured' ? 'warn' : 'pass');
+  } catch (error) {
+    const resultNode = latency ? $('scopeLatencyResult') : $('scopePulseVerdict');
+    resultNode.textContent = scopeSettingsText('已有 CSV 重新计算失败。', 'Saved CSV analysis failed.');
+    resultNode.className = 'scope-settings-status warn';
+    setScopeCaptureStatus('重新判定失败：' + error.message, 'Reassessment failed: ' + error.message, 'fail');
+  } finally {
+    state.scope.captureBusy = false;
+    syncScopeCaptureControls();
+  }
 }
 
 async function nextScopeCaptureName(directory, threshold, requestedTrial) {
@@ -1970,7 +2324,7 @@ async function nextScopeCaptureName(directory, threshold, requestedTrial) {
 }
 
 function validateScopeCapture(capture) {
-  if (!capture || capture.mode !== 'raw' || typeof capture.screenshotJpeg !== 'string'
+  if (!capture || capture.mode !== 'raw'
       || !Number.isFinite(capture.capturedAt) || !Number.isFinite(capture.timebaseSeconds) || capture.timebaseSeconds <= 0
       || !Number.isInteger(capture.memoryDepth) || capture.memoryDepth < 1 || capture.memoryDepth > 500000000
       || !Number.isFinite(capture.sampleRate) || capture.sampleRate <= 0
@@ -1979,6 +2333,11 @@ function validateScopeCapture(capture) {
       || !capture.enabledChannels.every((channel) => Number.isInteger(channel) && channel >= 1 && channel <= 4)) {
     throw new Error(scopeSettingsText('完整采集数据无效，请更新并重启数据桥。', 'Invalid full-memory capture. Update and restart the bridge.'));
   }
+  if (capture.screenshotJpeg == null) {
+    if (capture.screenshotStatus !== 'missing') throw new Error('Missing screenshot status');
+    return null;
+  }
+  if (typeof capture.screenshotJpeg !== 'string') throw new Error('Invalid capture JPEG');
   const image = Uint8Array.from(atob(capture.screenshotJpeg), (character) => character.charCodeAt(0));
   if (image[0] !== 0xff || image[1] !== 0xd8 || image[2] !== 0xff) throw new Error('Invalid capture JPEG');
   return image;
@@ -2000,27 +2359,67 @@ async function writeScopeCaptureFile(directory, name, contents) {
 }
 
 async function saveStoppedScopeCapture() {
-  if (state.scope.captureBusy || state.scope.settingsBusy || state.instrumentsOffBusy) return;
+  if (state.scope.captureBusy || state.scope.settingsBusy || state.scope.thresholdBusy || state.autoTest.running || state.instrumentsOffBusy) return;
   let reserved = null;
   let activeWriter = null;
+  let captureStarted = false;
   try {
-    const naming = scopeCaptureNaming();
     const ip = normalizedScopeIp();
+    const testType = $('scopeCaptureType').value;
+    let latencySettings = null;
+    if (testType === 'latency') {
+      const frequencyMHz = Number($('scopeLatencyFrequencyMHz').value);
+      const amplitudeVpp = Number($('scopeLatencyAmplitudeVpp').value);
+      const thresholdMillivolts = Number($('scopeLatencyThresholdMv').value);
+      if (!$('scopeLatencyFrequencyMHz').value || !Number.isFinite(frequencyMHz) || frequencyMHz < 0.000001 || frequencyMHz > 50
+          || !$('scopeLatencyAmplitudeVpp').value || !Number.isFinite(amplitudeVpp) || amplitudeVpp < 0.001 || amplitudeVpp > 20
+          || !$('scopeLatencyThresholdMv').value || !Number.isFinite(thresholdMillivolts) || thresholdMillivolts <= 0 || thresholdMillivolts > 20000) {
+        throw new Error(scopeSettingsText('请填写有效的频率、Vpp 幅值和正数下降幅度门槛。', 'Enter valid frequency, Vpp amplitude, and a positive falling-amplitude threshold.'));
+      }
+      latencySettings = { frequencyHz: frequencyMHz * 1e6, amplitudeVpp, thresholdMillivolts };
+    }
     const generator = { ip: $('generatorIp').value.trim(), port: DEFAULT_GENERATOR_PORT,
       selectedChannel: Number($('generatorChannel').value) };
     state.scope.captureBusy = true;
     syncScopeSettingsControls();
+    syncAutomationControls();
+    syncChipThresholdControls();
+    setScopeCaptureStatus(testType === 'threshold' ? '正在回读芯片 CH1 实际阈值…' : '正在准备保存记录…',
+      testType === 'threshold' ? 'Reading actual chip CH1 threshold…' : 'Preparing capture…', 'running');
+    let thresholdMillivolts;
+    let pgaSettings = null;
+    if (testType === 'threshold') {
+      try {
+        thresholdMillivolts = await readChipCh1Threshold();
+      } catch (error) {
+        setChipThresholdStatus(`本次保存无法回读 CH1 阈值：${error.message}`,
+          `Cannot read chip CH1 threshold for this save: ${error.message}`, 'fail');
+        throw error;
+      }
+    }
+    if (testType === 'pga') pgaSettings = await readPgaCaptureSettings();
+    const naming = scopeCaptureNaming(thresholdMillivolts, testType);
+    if (testType === 'latency') {
+      $('scopeLatencyResult').textContent = scopeSettingsText('正在采集并计算延时…', 'Capturing and analyzing latency…');
+      $('scopeLatencyResult').className = 'scope-settings-status running';
+    }
+    if (testType === 'threshold') setChipThresholdStatus(`本次保存回读 CH1 阈值：${naming.threshold} mV。`,
+      `CH1 threshold read for this save: ${naming.threshold} mV.`, 'pass');
     // Use the bridge's runs folder by default; custom browser folders are optional.
     let directory = state.scope.captureDirectory;
     if (!directory) {
+      state.scope.lastPulseAssessment = null;
+      $('scopePulseVerdict').textContent = scopeSettingsText('保存完成后点击“判定最新记录”。', 'After saving, click Assess latest run.');
+      $('scopePulseVerdict').className = 'scope-settings-status idle';
       let progressHeader = null;
       const counts = new Map();
       let savedPath = '';
       setScopeCaptureStatus('正在暂停并保存到默认 runs 文件夹…', 'Stopping and saving to the default runs folder…', 'running');
+      captureStarted = true;
       const response = await sendScopeSettingsCommand({
         type: 'capture-save', protocol: 3, destination: 'bridge', ip, port: DEFAULT_SCOPE_PORT,
         threshold: naming.threshold, trial: naming.trial, build: WEB_CONSOLE_BUILD,
-        generator,
+        generator, testType, latencySettings, pgaSettings, chipThresholdMillivolts: thresholdMillivolts ?? null,
       }, (message) => {
         savedPath = message.savedPath || savedPath;
         if (message.event === 'capture-start') progressHeader = message.capture;
@@ -2037,23 +2436,33 @@ async function saveStoppedScopeCapture() {
       if (!capture || capture.mode !== 'raw' || typeof capture.savedPath !== 'string' || !capture.savedPath
           || !Number.isInteger(capture.memoryDepth) || capture.memoryDepth < 1
           || !Array.isArray(capture.channels) || capture.channels.length < 1
+          || (testType === 'latency' && capture.channels.length !== 4)
           || !capture.channels.every((channel) => channel.points === capture.memoryDepth)) {
         throw new Error(scopeSettingsText('本地保存未确认完成，请更新并重启数据桥。', 'Local save was not confirmed. Update and restart the bridge.'));
       }
-      const warning = Array.isArray(capture.warnings) && capture.warnings.length > 0;
+      const warning = (Array.isArray(capture.warnings) && capture.warnings.length > 0)
+        || (testType === 'latency' && capture.latencyAnalysis?.status !== 'measured');
       if (!capture.generator || !['ok', 'error'].includes(capture.generator.status)) {
         throw new Error(scopeSettingsText('记录缺少信号发生器配置，请更新并重启数据桥。', 'The record lacks generator configuration. Update and restart the bridge.'));
       }
+      if (testType !== 'threshold' && capture.testType !== testType) {
+        throw new Error(scopeSettingsText('数据桥版本不支持所选测试类型，请更新并重启。', 'Bridge does not support this capture type; update and restart it.'));
+      }
+      if (testType === 'latency') showLatencyAnalysis(capture.latencyAnalysis);
       setScopeAcquisitionStatus('保存结束，示波器已暂停（STOP）。', 'Save finished; scope is stopped (STOP).', 'pass');
+      if (typeof capture.baseName === 'string') $('scopeReanalyzeName').value = capture.baseName;
       const details = warning ? ` ${capture.warnings.join('; ')}` : '';
       setScopeCaptureStatus(
-        `已保存到 ${capture.savedPath}：${capture.channels.length} 个通道完整采集数据（每通道 ${capture.memoryDepth} 点）、截图和测试信息。示波器保持暂停。${details}`,
-        `Saved to ${capture.savedPath}: full acquired data for ${capture.channels.length} channels (${capture.memoryDepth} points each), screenshot, and test metadata. Scope remains stopped.${details}`,
+        `已保存到 ${capture.savedPath}：${capture.channels.length} 个通道完整采集数据（每通道 ${capture.memoryDepth} 点）、测试信息。示波器保持暂停。${details}`,
+        `Saved to ${capture.savedPath}: full acquired data for ${capture.channels.length} channels (${capture.memoryDepth} points each), test metadata. Scope remains stopped.${details}`,
         warning ? 'warn' : 'pass',
       );
       log(`Scope capture saved: ${capture.savedPath}`);
       return;
     }
+    $('scopePulseVerdict').textContent = scopeSettingsText('自定义文件夹记录不在数据桥默认 runs 中，无法使用网页判定。', 'Custom-folder captures cannot be assessed by the bridge.');
+    state.scope.lastPulseAssessment = null;
+    $('scopePulseVerdict').className = 'scope-settings-status warn';
     if (directory.requestPermission && await directory.requestPermission({ mode: 'readwrite' }) !== 'granted') {
       throw new Error(scopeSettingsText('没有文件夹写入权限。', 'Folder write permission was not granted.'));
     }
@@ -2074,12 +2483,20 @@ async function saveStoppedScopeCapture() {
         await activeWriter.close();
         activeWriter = null;
       };
-      const response = await sendScopeSettingsCommand({ type: 'capture-save', protocol: 2, ip, port: DEFAULT_SCOPE_PORT, generator }, async (message) => {
+      captureStarted = true;
+      const response = await sendScopeSettingsCommand({
+        type: 'capture-save', protocol: 2, ip, port: DEFAULT_SCOPE_PORT, generator,
+        threshold: naming.threshold, trial, build: WEB_CONSOLE_BUILD, testType, latencySettings, pgaSettings,
+        chipThresholdMillivolts: thresholdMillivolts ?? null,
+      }, async (message) => {
         if (message.state === 'capture-start') {
           if (header) throw new Error('Duplicate capture header');
           const image = validateScopeCapture(message.capture);
           header = message.capture;
-          await writeScopeCaptureFile(reserved, screenshotFile, image);
+          if (image) {
+            await writeScopeCaptureFile(reserved, screenshotFile, image);
+            files.push(screenshotFile);
+          }
           return;
         }
         if (!header) throw new Error('Missing full-memory capture header');
@@ -2126,25 +2543,32 @@ async function saveStoppedScopeCapture() {
             const entry = received.get(channel.channel);
             return entry && entry.points === header.memoryDepth && JSON.stringify(entry.info) === JSON.stringify(channel);
           })) throw new Error(scopeSettingsText('完整内存数据未传输完成，请确认数据桥已更新。', 'Full memory transfer did not complete. Ensure the bridge is updated.'));
+      if (testType === 'latency' && received.size !== 4) throw new Error('延时测试要求示波器 CH1–CH4 全部开启。');
       await closeChannel();
       if (!capture.generator || !['ok', 'error'].includes(capture.generator.status)) {
         throw new Error(scopeSettingsText('记录缺少信号发生器配置，请更新并重启数据桥。', 'The record lacks generator configuration. Update and restart the bridge.'));
       }
       const metadata = {
         schemaVersion: 2, complete: true, threshold: naming.threshold, trial, build: WEB_CONSOLE_BUILD,
+        testType, latencySettings, pgaSettings, chipThresholdMillivolts: thresholdMillivolts ?? null,
         captureTime: new Date(capture.capturedAt * 1000).toISOString(), savedTime: new Date().toISOString(),
         ...capture,
-        files: [...files, screenshotFile],
+        files: [...files],
       };
       delete metadata.screenshotJpeg;
       await writeScopeCaptureFile(reserved, `${baseName}.json`, JSON.stringify(metadata, null, 2));
+      if (testType === 'latency') {
+        $('scopeLatencyResult').textContent = scopeSettingsText('自定义文件夹已保存原始 CSV；智能计算请将记录保存到默认 runs 文件夹。',
+          'Raw CSVs saved to custom folder; use the default runs folder for automatic analysis.');
+        $('scopeLatencyResult').className = 'scope-settings-status warn';
+      }
       await reserved.removeEntry('INCOMPLETE.txt');
       setScopeAcquisitionStatus('保存结束，示波器已暂停（STOP）。', 'Save finished; scope is stopped (STOP).', 'pass');
       const warning = Array.isArray(capture.warnings) && capture.warnings.length > 0;
       const details = warning ? ` ${capture.warnings.join('; ')}` : '';
       setScopeCaptureStatus(
-        `已保存到 ${directory.name}/${baseName}：${capture.channels.length} 个通道完整采集数据（每通道 ${capture.memoryDepth} 点）、截图和测试信息。示波器保持暂停。${details}`,
-        `Saved to ${directory.name}/${baseName}: full acquired data for ${capture.channels.length} channels (${capture.memoryDepth} points each), screenshot, and test metadata. Scope remains stopped.${details}`,
+        `已保存到 ${directory.name}/${baseName}：${capture.channels.length} 个通道完整采集数据（每通道 ${capture.memoryDepth} 点）、测试信息。示波器保持暂停。${details}`,
+        `Saved to ${directory.name}/${baseName}: full acquired data for ${capture.channels.length} channels (${capture.memoryDepth} points each), test metadata. Scope remains stopped.${details}`,
         warning ? 'warn' : 'pass',
       );
       log(`Scope capture saved: ${baseName}`);
@@ -2153,22 +2577,51 @@ async function saveStoppedScopeCapture() {
     else await perform();
   } catch (error) {
     if (error.name === 'AbortError' && !reserved) return;
-    const note = reserved || !state.scope.captureDirectory ? scopeSettingsText(' 示波器可能已暂停；未完成目录已保留，请勿当作成功记录。', ' The scope may be stopped. Any incomplete directory is retained and must not be treated as a successful capture.') : '';
+    state.scope.lastPulseAssessment = null;
+    $('scopePulseVerdict').textContent = scopeSettingsText('保存失败；请检查记录后再判定。', 'Save failed; check the record before assessing.');
+    $('scopePulseVerdict').className = 'scope-settings-status warn';
+    if ($('scopeCaptureType').value === 'latency') {
+      $('scopeLatencyResult').textContent = scopeSettingsText('延时保存或计算失败：', 'Latency capture or analysis failed: ') + error.message;
+      $('scopeLatencyResult').className = 'scope-settings-status fail';
+    }
+    const note = reserved || captureStarted ? scopeSettingsText(' 示波器可能已暂停；若留下未完成目录，请勿当作成功记录。', ' The scope may be stopped. Do not treat any incomplete directory as a successful capture.') : '';
     const path = error.savedPath ? ` ${error.savedPath}` : '';
-    setScopeCaptureStatus(`保存失败：${error.message}${path}${note} 已暂停的示波器也可以保存；无需连接 BLE 或实时视频。请检查数据桥、示波器 IP 和控制连接。`,
-      `Save failed: ${error.message}${path}${note} Saving an already stopped scope is supported and does not require BLE or live video. Check the bridge, scope IP, and control connection.`, 'fail');
+    const checkZh = $('scopeCaptureType').value === 'threshold' ? '请检查芯片 BLE 连接、数据桥和示波器状态。' : '请检查数据桥、发生器和示波器状态。';
+    const checkEn = $('scopeCaptureType').value === 'threshold' ? 'Check the chip BLE connection, bridge, and scope state.' : 'Check the bridge, generator, and scope state.';
+    setScopeCaptureStatus(`保存失败：${error.message}${path}${note} ${checkZh}`,
+      `Save failed: ${error.message}${path}${note} ${checkEn}`, 'fail');
     log(scopeSettingsText(`示波器保存失败：${error.message}${path}`, `Scope save failed: ${error.message}${path}`));
   } finally {
     if (activeWriter) { try { await activeWriter.abort(); } catch (_) { /* Keep the incomplete marker. */ } }
     state.scope.captureBusy = false;
     syncScopeSettingsControls();
+    syncAutomationControls();
+    syncChipThresholdControls();
   }
 }
 
 function initializeScopeCapture() {
-  // Never restore threshold/code or trial number from storage.
-  $('scopeCaptureThreshold').value = '';
+  // Never restore trial number from storage; the threshold is read from the chip for every save.
   $('scopeCaptureTrial').value = '';
+  $('scopeReanalyzeName').value = '';
+  $('scopePulseVerdict').textContent = scopeSettingsText('点击判定后显示上下脉冲数量与平均触发电压。', 'Assessment shows upper/lower pulse counts and mean trigger voltages.');
+  $('scopeCaptureType').addEventListener('change', syncScopeCaptureControls);
+  $('scopeAnalogReadBtn').addEventListener('click', () => run(async () => {
+    try { await readScopeAnalogMonitor(); }
+    catch (error) { setScopeAnalogStatus(`读取监控模式失败：${error.message}`, 'fail'); throw error; }
+  }));
+  $('scopeAnalogApplyBtn').addEventListener('click', () => run(applyScopeAnalogMonitor));
+  $('scopePgaReadBtn').addEventListener('click', () => run(async () => {
+    try { await readScopePgaGain(); }
+    catch (error) { setScopePgaStatus('读取 CH1 PGA 失败：' + error.message, 'fail'); throw error; }
+  }));
+  $('scopePgaApplyBtn').addEventListener('click', () => run(applyScopePgaGain));
+  $('scopePgaGainSelect').addEventListener('change', () =>
+    setScopePgaStatus('PGA 档位选择已修改，尚未写入芯片；点击“应用 CH1 PGA 并回读”。'));
+  for (const id of ['scopeToutSelect', 'scopeSamplePd']) {
+    $(id).addEventListener('change', () => setScopeAnalogStatus('模式选择已修改，尚未写入芯片；点击“应用并回读”。', 'idle'));
+  }
+  updateScopeCaptureType();
   $('scopeCaptureDefaultBtn').addEventListener('click', () => {
     if (state.scope.captureBusy) return;
     state.scope.captureDirectory = null;
@@ -2181,11 +2634,13 @@ function initializeScopeCapture() {
     });
   });
   $('scopeCaptureSaveBtn').addEventListener('click', () => { void saveStoppedScopeCapture(); });
+  $('scopeReanalyzeBtn').addEventListener('click', () => { void reassessSavedScopeCsv(); });
+  $('scopeAssessLatestBtn').addEventListener('click', () => { void reassessSavedScopeCsv(true); });
 }
 
 function restoreScopeSettings() {
-  // Start each page at 10k; stale browser preferences must not restore 1M.
-  $('scopeAcquisitionPoints').value = '10000';
+  // Start each page in the four-cycle preset, independent of stale preferences.
+  $('scopeAcquisitionPoints').value = 'four-cycles';
   try {
     const saved = JSON.parse(localStorage.getItem(SCOPE_SETTINGS_STORAGE_KEY) || '{}');
     if (saved.ip) $('scopeInstrumentIp').value = saved.ip;
@@ -3042,7 +3497,7 @@ async function updateSupply(action, enabled) {
 function syncInstrumentsOffControls() {
   const button = $('instrumentsOffBtn');
   if (!button) return;
-  button.disabled = Boolean(state.instrumentsOffBusy || state.scope.settingsBusy || state.scope.captureBusy
+  button.disabled = Boolean(state.instrumentsOffBusy || state.scope.settingsBusy || state.scope.captureBusy || state.scope.thresholdBusy
     || state.supply.busy || state.autoTest.running || $('generatorStatus').classList.contains('running'));
   button.setAttribute('aria-busy', String(Boolean(state.instrumentsOffBusy)));
 }
@@ -3790,7 +4245,12 @@ async function sendRegReq(req, timeoutMs = 3000) {
 }
 
 async function regCommand(op) {
-  const rsp = await sendRegReq(packRegReq(op));
+  const request = packRegReq(op);
+  if (request.target === 1 && request.addr === CHANNEL_REGISTERS[1][0].addr
+      && op !== REG.READ && (state.scope.captureBusy || state.scope.thresholdBusy)) {
+    throw new Error('正在保存数据或修改 CH1 阈值，请稍后再写入 CH1_CTRL。');
+  }
+  const rsp = await sendRegReq(request);
   if (rsp.status !== REG.OK) {
     throw new Error(`寄存器操作失败：${regStatusName(rsp.status)}`);
   }
@@ -3837,6 +4297,103 @@ function channelVthCodeFromMillivolts(channel) {
 
 function channelVthMillivoltsFromCode(code) {
   return (code + 1) * CHANNEL_VTH.stepMillivolts;
+}
+
+function syncChipThresholdControls() {
+  const busy = state.scope.thresholdBusy || state.scope.captureBusy || state.scope.settingsBusy || state.scope.analogBusy || state.autoTest.running || state.instrumentsOffBusy;
+  const connected = Boolean(state.server?.connected && state.chars.regReq);
+  for (const button of $('scopeChipThreshold').querySelectorAll('button')) button.disabled = busy || !connected;
+  $('ch1VthMv').disabled = busy || !connected;
+  $('ch1ReadBtn').disabled = busy || !connected;
+  $('ch1WriteBtn').disabled = busy || !connected;
+  $('scopeChipThreshold').setAttribute('aria-busy', String(state.scope.thresholdBusy));
+}
+
+function setChipThresholdStatus(zh, en, level = 'idle') {
+  const node = $('scopeChipThresholdStatus');
+  node.textContent = scopeSettingsText(zh, en);
+  node.className = `scope-settings-status ${level}`;
+}
+
+async function readChipCh1Threshold() {
+  if (!state.server?.connected || !state.chars.regReq) {
+    throw new Error(scopeSettingsText('请先连接芯片 BLE，才能回读 CH1 阈值。', 'Connect the chip over BLE before reading its CH1 threshold.'));
+  }
+  const response = await sendRegReq({
+    target: 1, op: REG.READ, width: 2, addr: CHANNEL_REGISTERS[1][0].addr, value: 0, mask: 0xffff,
+  });
+  if (response.status !== REG.OK || !Number.isInteger(response.value) || response.value < 0 || response.value > 0xffff) {
+    throw new Error(scopeSettingsText('芯片 CH1_CTRL 回读失败：', 'Chip CH1_CTRL read failed: ') + regStatusName(response.status));
+  }
+  const millivolts = channelVthMillivoltsFromCode((response.value >> 8) & 0xff);
+  $('ch1VthMv').value = String(millivolts);
+  renderChannelRegisterPlan(1);
+  return millivolts;
+}
+
+async function writeChipCh1Threshold(millivolts) {
+  const code = millivolts / CHANNEL_VTH.stepMillivolts - 1;
+  if (!Number.isInteger(code) || code < 0 || code > 0xff) {
+    throw new Error(scopeSettingsText('CH1 阈值必须是 8–2048 mV，且为 8 mV 的整数档。', 'CH1 threshold must be 8–2048 mV in 8 mV steps.'));
+  }
+  // Only update VTH[15:8]; never write CH_EN, PGA or the other CH1 registers.
+  const response = await sendRegReq({
+    target: 1, op: REG.UPDATE_BITS, width: 2, addr: CHANNEL_REGISTERS[1][0].addr,
+    value: code << 8, mask: 0xff00,
+  });
+  if (response.status !== REG.OK) {
+    throw new Error(scopeSettingsText('CH1 阈值写入失败：', 'CH1 threshold write failed: ') + regStatusName(response.status));
+  }
+  const actual = await readChipCh1Threshold();
+  if (actual !== millivolts) {
+    throw new Error(scopeSettingsText(`写入后回读 ${actual} mV，与目标 ${millivolts} mV 不符。`,
+      `Read back ${actual} mV after writing, expected ${millivolts} mV.`));
+  }
+  return actual;
+}
+
+async function operateChipCh1Threshold(action) {
+  if (state.scope.thresholdBusy || state.scope.captureBusy || state.scope.settingsBusy || state.autoTest.running || state.instrumentsOffBusy) return;
+  try {
+    // Capture the manually entered value before the fresh readback updates the input.
+    const requested = action === 'apply' ? (channelVthCodeFromMillivolts(1) + 1) * CHANNEL_VTH.stepMillivolts : null;
+    state.scope.thresholdBusy = true;
+    syncScopeSettingsControls();
+    syncAutomationControls();
+    syncInstrumentsOffControls();
+    setChipThresholdStatus('正在读取芯片 CH1 阈值…', 'Reading chip CH1 threshold…', 'running');
+    await maybePowerOnForChannel(1);
+    const current = await readChipCh1Threshold();
+    if (action === 'read') {
+      setChipThresholdStatus(`芯片 CH1 实际阈值：${current} mV。`, `Actual chip CH1 threshold: ${current} mV.`, 'pass');
+      return;
+    }
+    const target = action === 'next' ? current + CHANNEL_VTH.stepMillivolts : requested;
+    if (target > CHANNEL_VTH.maximumMillivolts) {
+      throw new Error(scopeSettingsText('当前已是 2048 mV，不能再增加 8 mV。', 'Already at 2048 mV; cannot increase by 8 mV.'));
+    }
+    setChipThresholdStatus(`正在写入 ${target} mV 并回读…`, `Writing and verifying ${target} mV…`, 'running');
+    const actual = await writeChipCh1Threshold(target);
+    setChipThresholdStatus(`CH1 阈值已从 ${current} mV 改为 ${actual} mV，回读一致。`,
+      `CH1 threshold changed from ${current} mV to ${actual} mV; readback matches.`, 'pass');
+  } catch (error) {
+    const caution = action === 'read' ? '' : ' 如已发出写入指令，请先读取当前阈值确认，避免重复递增。';
+    setChipThresholdStatus(`CH1 阈值操作失败：${error.message}${caution}`,
+      `CH1 threshold operation failed: ${error.message}${action === 'read' ? '' : ' If a write was sent, read the current threshold before retrying.'}`, 'fail');
+    log(scopeSettingsText(`CH1 阈值操作失败：${error.message}`, `CH1 threshold operation failed: ${error.message}`));
+  } finally {
+    state.scope.thresholdBusy = false;
+    syncScopeSettingsControls();
+    syncAutomationControls();
+    syncInstrumentsOffControls();
+  }
+}
+
+function initializeChipThresholdControls() {
+  $('scopeChipThresholdField').appendChild($('ch1VthMv').closest('label'));
+  $('scopeChipThresholdReadBtn').addEventListener('click', () => { void operateChipCh1Threshold('read'); });
+  $('scopeChipThresholdApplyBtn').addEventListener('click', () => { void operateChipCh1Threshold('apply'); });
+  $('scopeChipThresholdNextBtn').addEventListener('click', () => { void operateChipCh1Threshold('next'); });
 }
 
 function getChannelRegisterPlan(channel) {
@@ -4006,6 +4563,25 @@ async function readChannelRegisters(channel, { clear = true, expectedPlan = null
 }
 
 async function writeChannelRegisters(channel) {
+  if (channel === 1 && (state.scope.captureBusy || state.scope.thresholdBusy)) {
+    throw new Error('正在保存数据或修改 CH1 阈值，请稍后再写入 CH1。');
+  }
+  if (channel !== 1) return writeChannelRegistersCore(channel);
+  state.scope.thresholdBusy = true;
+  syncScopeSettingsControls();
+  syncAutomationControls();
+  syncInstrumentsOffControls();
+  try {
+    return await writeChannelRegistersCore(channel);
+  } finally {
+    state.scope.thresholdBusy = false;
+    syncScopeSettingsControls();
+    syncAutomationControls();
+    syncInstrumentsOffControls();
+  }
+}
+
+async function writeChannelRegistersCore(channel) {
   const label = channelLabel(channel);
   if (!$(channelElementId(channel, 'WriteConfirm')).checked) {
     throw new Error(`请先确认允许写入 ${label} 的可写位`);
@@ -5747,6 +6323,7 @@ function initializeChannelControls() {
 
 function bindUi() {
   initializeChannelControls();
+  initializeChipThresholdControls();
   initializeScopeSettings();
   initializeScopeCapture();
   initializeSupplyControls();

@@ -234,13 +234,29 @@ ws://127.0.0.1:8765
 
 ### Threshold Test: Stop And Save
 
-Under the scope controls, **Threshold test recording / 阈值测试记录** provides
-an empty threshold/code field, an optional trial number, a default runs folder,
-an optional custom folder picker, and
-**Stop and save current data / 暂停并保存当前数据**. Threshold and trial number
-are never defaulted or restored from browser storage. The threshold is a test
-label and does not program the ASC or scope threshold.
+Next to the scope controls, **Chip CH1 threshold / 芯片 CH1 阈值** moves the
+existing CH1 VTH input into the scope area. **Read current threshold** reads
+CH1_CTRL over BLE. **Set CH1 threshold** writes the entered 8 mV step with a
+VTH-only mask and verifies readback. **Next threshold (+8 mV)** first reads the
+actual chip value, increments by 8 mV, writes only VTH, and verifies it again;
+2048 mV is the maximum. The chip must be connected for these actions.
 
+**Scope test recording / 示波器测试记录** provides an optional trial number,
+a default runs folder, an optional custom folder picker, and **Stop and save
+data / 暂停并保存数据**. Threshold saves read the actual chip CH1 threshold over BLE
+before touching the scope. If the read fails, saving stops without assigning
+a threshold name. The readback mV value becomes the run-folder prefix and the
+assessment target, for example `32_4`. Trial numbers are never restored from
+browser storage. Saved CSV samples are not changed.
+
+The capture selector offers **threshold**, **output demo**, and **output latency**. Threshold keeps the chip CH1 readback, mV-based run name, and pulse assessment. Demo saves enabled scope channels and actual generator readback without grading. Latency saves all four RAW CSV channels to the default bridge runs folder under a latency_frequencyMHz_amplitudeVpp_thresholdmV_trial name (for example latency_2p5MHz_2Vpp_1248mV_1). The latency form defaults to 2.5 MHz, 2 Vpp, and 1248 mV, and all three values are editable and saved with the generator readback in JSON.
+
+For latency, wire scope CH1 to input differential +, CH2 to input differential −, CH3 to output pulse +, and CH4 to output pulse −. Verify scope voltage/probe ranges and generator settings before applying the signal. The start time is when CH1−CH2 has fallen by the entered amplitude from its preceding sustained high plateau, with an interpolated crossing. The level is taken from the highest sufficiently flat window before each edge, not a raw peak sample; short coupled spikes are rejected. The end time is the interpolated crossing of CH3−CH4 through 50% of its sustained stable pulse excursion relative to its preceding baseline. The output plateau likewise requires a multi-sample flat window instead of three high samples. The result reports a median over matched pulses, spread, sample interval, and event timestamps. No pass/fail limit or probe/cable skew compensation is applied. Saved runs can be recalculated by name.
+
+At 2.5 MHz, the period is 400 ns and half-period 200 ns. Set a scope sample rate of at least 100 MSa/s (20 samples per half-period), with at least five captured periods and enough memory depth; verify the actual rate with the scope readback. The four-cycle 10 MSa/s preset supplies only one sample per 100 ns and is insufficient. Saving a waveform does not change the acquisition settings. If sampling, generator readback, input crossings, or output pulse plateau are inadequate, the raw files remain saved and the analysis reports insufficient data.
+The separate **CH1 PGA gain test · VOUT analog monitor** panel appears before the ASC four-channel register configuration and uses the v4p4 register map. Choose the CH1 PGA_GAIN code here and click **Apply CH1 PGA and read back**; this changes only CH1_CTRL[5:2]. Changing the dropdown alone does not write the chip. In the VOUT monitor panel select TOUT_SEL=101b (GLB_CTRL0[15:13], mask 0xE000, value 0xA000) and T_SAMP_PD=1 (GLB_CTRL1[11], mask/value 0x0800), then click **Apply and read back**. This routes channel 1's internal VDIFF monitor to the chip VOUT pin and enables continuous observation while normal sampling is suppressed. The scope channel names CH1–CH4 are unrelated to chip CH1. Observe VOUT with a scope probe; setting the chip registers may change its waveform, but the UI does not directly control scope display channels or guarantee a visible gain change.
+
+For a PGA waveform record, select **CH1 PGA gain observation** under scope test records. Saving first reads and verifies chip CH1_CTRL, TOUT_SEL, and T_SAMP_PD. The bridge reads the selected generator channel and names the folder from the verified gain code and actual generator frequency/amplitude: for example pga_CH1_G3_0p01MHz_0p1Vpp_1. It stores full RAW CSV traces for all enabled scope channels, generator readback, chip register readbacks, and a scope screenshot when available. The generator output must be ON and report Vpp. If chip or generator readback is missing, it refuses to label the run as PGA. VOUT is an internal VDIFF monitor, not a documented calibrated PGA output. Compare VOUT amplitudes across gain codes under fixed input conditions, but do not call VOUT/input an absolute PGA gain without an independently verified transfer relationship. Restore T_SAMP_PD=0 and TOUT_SEL=000b after observing.
 By default, the Python bridge saves directly to **`runs` beside
 `scope_bridge.py`**, currently `D:\时维\ASC-Web-Console\runs`. The folder is
 created automatically and ignored by Git. No browser folder selection is needed
@@ -251,13 +267,13 @@ The bridge supports `--runs-dir` to explicitly select a different root.
 
 For a custom destination on the browser PC, click **Choose another save folder /
 选择其他保存文件夹** using desktop Chrome or Edge on HTTPS or localhost.
-Enter a label such as `32mV` or `0x04`. Clicking Save checks the scope state,
+Clicking Save checks the scope state,
 sends `:STOP` only when it is not already stopped, verifies STOP, and exports
 every enabled CH1–CH4 analog channel. Acquisition remains stopped afterward.
 Name conflicts and creation of the run directory are checked before stopping.
 Custom browser folder selection/permission is also checked first.
 An already stopped scope is supported: it is saved without sending `:RUN` or
-another `:STOP`. Neither BLE nor the live video connection is required. A failed
+another `:STOP`. BLE is required for threshold mode's fresh CH1 read; a live video connection is not required. A failed
 save shows the control/file error and any reserved path, with an incomplete
 marker retained. Only a confirmed completion is shown as saved.
 
@@ -265,11 +281,11 @@ Each test is placed in its own folder, for example:
 
 ```text
 runs/
-  32mV_4/
-    32mV_4_CH1.csv
-    32mV_4_CH2.csv
-    32mV_4.jpg
-    32mV_4.json
+  32_4/
+    32_4_CH1.csv
+    32_4_CH2.csv
+    32_4.jpg
+    32_4.json
 ```
 
 CSV columns are `time_s,voltage_V`. The export uses **RAW mode to read the full
@@ -293,8 +309,9 @@ Restart the bridge after updating Python code; refreshing the page alone does
 not update the running process.
 Screenshot requests use a separate connection with up to three attempts. A
 display-query timeout therefore cannot leave the waveform socket's buffered
-reader unusable. Repeated screenshot failure still aborts before successful
-completion; the screenshot is never replaced with an unrelated cached image.
+reader unusable. Repeated screenshot failure is recorded as a warning and
+as screenshotStatus=missing; complete CSV and JSON can still be saved without
+a JPEG.
 
 No 1,000-point screen limit or deliberate sampling
 reduction is applied. This is the current acquisition record, not historical
@@ -397,10 +414,21 @@ operation lock and are disabled while a capture is being saved. Status is a
 sample from the latest action, rather than continuous monitoring. After a
 connection failure, read status before retrying a toggle.
 
-New acquisitions started with this page default to **10,000 points per channel**.
-The point-count selector also offers 100,000, 1,000,000, or keeping the instrument
-setting. Every page load starts at 10,000 points; old browser preferences cannot
-silently restore one million. Before `:RUN` from STOP or
+New acquisitions started with this page default to the four-cycle preset:
+40 us/div and 10,000 points per channel for a 10 kHz input. Saved runs 32_2
+through 32_4 verified 10 MSa/s for that pair. The bridge checks the rate
+after starting and requests STOP if it is not exactly 10 MSa/s.
+The point-count selector also offers 10,000, 1,000,000, or preserving the
+instrument setting. Every page load selects the four-cycle preset; old browser
+preferences cannot silently restore one million. Before `:RUN` from STOP or
+`:SINGle`, the exact 50 MSa/s option requires the verified 20 us/div and
+10,000-point combination from saved run 32_1. It preserves any manually
+applied timebase and reports a conflict before starting if it differs from
+20 us/div. A stopped scope can report the previous capture rate, so the
+bridge checks the rate after starting and requests STOP if it is not exactly
+50,000,000 Sa/s. At 10 kHz, four cycles across ten display divisions call
+for 40 us/div; select a fixed point count or preserve instrument settings
+when that display span takes priority. Otherwise, before
 `:SINGle`, the bridge sets `:ACQuire:MDEPth`, verifies completion and reads the
 requested depth back. Failed verification prevents starting the acquisition.
 Changing the selector alone, reading status, pausing, and saving never resize a
@@ -422,6 +450,59 @@ timebase or narrower near-threshold pulses need another sampling check; the
 simulation does not establish the instrument's real 10k acquisition behavior.
 Higher point counts remain available for these cases.
 
+### Automatic Pulse Assessment
+
+The default runs-folder save stops the scope and writes the CSV capture.
+Assessment is a separate action: enter a saved folder name and click
+**Assess named run**, or click **Assess latest run** to select the most recent
+complete capture with a numeric mV folder name and CH1/CH2/CH3/CH4 CSVs.
+The latest selection uses the saved timestamp in the capture JSON and skips
+incomplete runs. Neither action changes the saved CSVs or contacts the scope.
+Either CH3 or CH4 may pulse first. All CSV events remain available for audit;
+the saved ten-division display window is assessed. Nearby same-output pulses
+within a measured half-period are grouped as candidates, regardless of local
+CH2 slope. Each group may have one or two choices; three same-output pulses,
+mixed outputs in one half-cycle, or nonalternating outputs fail. Dynamic
+programming ranks each full sequence by its mean absolute percentage error
+against the folder target. Upper and lower transition groups each require mean absolute error at most 30%.
+The absolute value is taken for each step's error before averaging, so high
+and low errors cannot cancel. Individual out-of-range steps remain visible
+for diagnosis but do not alone fail the run.
+One passing sequence is OK, several passing sequences require REVIEW, and no
+passing sequence is FAIL. For FAIL a closest diagnostic path and its failing
+steps are shown; this path is not a confirmed trigger. CH2 switching
+spikes are not used to choose a pulse because both true and false output
+events may have them. CH1 and CH2 are now both recorded. At each aligned
+sample the measured differential is CH1 minus CH2; measured common mode is
+(CH1+CH2)/2. A local line fit excludes 0.5 microseconds around each output
+pulse and uses clean points up to 3 microseconds on either side. Trigger
+selection, adjacent steps, and upper/lower averages use fitted CH1−CH2
+voltages. The old 2.98 V midpoint and estimated complementary waveform are
+no longer used. Missing or nearly flat CH1 data yields REVIEW; reacquire
+after connecting the probe. Both signed steps remain in the result.
+The verdict's upper and lower threshold values are separate averages of the
+absolute CH1−CH2 voltage change from the previous opposite-output pulse to
+each current upper or lower pulse. The first pulse has no preceding comparison
+and is counted as a pulse but excluded from the step average. Raw CH1−CH2
+levels at pulse times remain available in the assessment data for inspection.
+Candidate indices, selected events and differences are retained in JSON. The
+assessment itself reads all four saved channel CSVs and the numeric mV
+target parsed from the run folder name before its final trial suffix.
+Generator readback and scope settings are not required.
+The page's **Reassess saved CSVs** action accepts an existing default-runs
+folder name. For example, 32_1 means a 32 mV target for trial 1. It
+rereads the four CSV files and performs the same check without contacting
+either instrument or changing source files. A code-only folder prefix cannot
+be converted to an mV threshold, so the verdict is not assessed.
+Absent
+channels, unusable data, or nonnumeric labels are inconclusive or not assessed.
+The verdict and fit details are returned to the page when assessment is
+requested. Custom browser-folder saves still export the original data but
+cannot be assessed through the bridge's default runs folder.
+Automatic assessment is limited to 200,000 points per channel; larger records
+remain saved without a verdict. The chip CH1 threshold controls program only
+the VTH bits and verify the actual register value.
+
 ### Oscilloscope Scale, Offset, And Timebase
 
 The **Oscilloscope scale and offset / 示波器量程与偏移** controls are below the
@@ -441,10 +522,10 @@ support these controls.
    channels; independent timebases per channel are not provided by this control.
 
 Changing units converts the displayed number while preserving its value.
-CH2–CH4 start with fixed, editable page defaults: CH2 **100 mV/div, −2.7 V**
+CH1–CH4 start with fixed, editable page defaults: CH1 and CH2 **100 mV/div, −2.7 V**
 offset; CH3 **1 V/div, −250 mV** offset; CH4 **1 V/div, −2.6 V** offset. These
 are not instrument readback and are sent only when **Apply channel** is clicked.
-CH1 and the main timebase start empty. Reading settings replaces the fields
+The main timebase starts empty. Reading settings replaces the fields
 with actual instrument values; reloading the page restores the fixed defaults. Editing
 fields, connecting video, and changing language never apply settings. Values
 are written only after clicking Apply and are queried back over SCPI; the form

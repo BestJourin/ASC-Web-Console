@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+from pulse_analysis import analyze_capture, recorded_threshold_mv
+from latency_analysis import analyze_latency
 import hashlib
 import hmac
 import ipaddress
@@ -27,7 +29,7 @@ from urllib.parse import ParseResult, parse_qs, urlsplit
 
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-BRIDGE_BUILD = "20261117-capture-10k"
+BRIDGE_BUILD = "20261119-ch1-pga-capture"
 DEFAULT_SCOPE_IP = "192.168.110.10"
 DEFAULT_SCOPE_PORT = 5025
 DEFAULT_GENERATOR_PORT = 5555
@@ -36,8 +38,41 @@ DEFAULT_BRIDGE_PORT = 8765
 DEFAULT_INTERVAL_MS = 1000
 CAPTURE_CHUNK_POINTS = 10000
 CAPTURE_CHUNK_ATTEMPTS = 3
+CAPTURE_WAVEFORM_RESPONSE_TIMEOUT_SECONDS = 8.0
 MAX_CAPTURE_POINTS = 500000000
 DEFAULT_RUNS_DIRECTORY = Path(__file__).resolve().parent / "runs"
+
+
+def latest_assessable_run(root: Path) -> str:
+    """Choose the newest complete run with a numeric mV target and required CSVs."""
+    candidates = []
+    if root.is_dir():
+        for directory in root.iterdir():
+            if (not directory.is_dir() or directory.is_symlink()
+                    or recorded_threshold_mv(directory.name) is None):
+                continue
+            metadata_path = directory / f"{directory.name}.json"
+            if (directory / "INCOMPLETE.txt").exists() or not metadata_path.is_file():
+                continue
+            if any(not (directory / f"{directory.name}_CH{ch}.csv").is_file()
+                   for ch in (1, 2, 3, 4)):
+                continue
+            try:
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                if not isinstance(metadata, dict) or metadata.get("complete") is not True:
+                    continue
+                if recorded_threshold_mv(directory.name) != recorded_threshold_mv(
+                        f"{metadata.get('threshold')}_{metadata.get('trial')}"):
+                    continue
+                saved_at = metadata.get("savedAt")
+                if isinstance(saved_at, bool) or not isinstance(saved_at, (int, float)) or not math.isfinite(saved_at):
+                    saved_at = metadata_path.stat().st_mtime
+                candidates.append((saved_at, directory.name))
+            except (OSError, ValueError, TypeError):
+                continue
+    if not candidates:
+        raise ValueError("No complete saved run with a numeric mV folder name and CH1/CH2/CH3/CH4 CSVs was found")
+    return max(candidates)[1]
 
 
 def recv_exact(stream: object, length: int) -> bytes:
@@ -110,7 +145,7 @@ class RigolScope:
             raise ValueError("The oscilloscope response is not a JPEG screenshot")
         return image
 
-    def capture_stopped(self, emit=None, generator_reader=None) -> dict:
+    def capture_stopped(self, emit=None, generator_reader=None, require_latency_inputs=False) -> dict:
         """Stream every stored analog sample without restarting acquisition."""
         # Deep records can take minutes or hours. Bound each I/O and the overall
         # operation, while keeping memory proportional to one transfer chunk.
@@ -135,9 +170,10 @@ class RigolScope:
                     timeout()
                     connection.sendall(f"{command}\n".encode("ascii"))
 
-                def response(max_bytes: int = 4 * 1024 * 1024) -> bytes:
+                def response(max_bytes: int = 4 * 1024 * 1024, io_timeout_s: float = 30.0) -> bytes:
                     for _ in range(4):
                         timeout()
+                        connection.settimeout(min(io_timeout_s, max(0.001, deadline - time.monotonic())))
                         first = read_exact(reader, 1)
                         if first in (b"\r", b"\n"):
                             continue
@@ -151,6 +187,7 @@ class RigolScope:
                             payload = bytearray()
                             while len(payload) < int(length_text):
                                 timeout()
+                                connection.settimeout(min(io_timeout_s, max(0.001, deadline - time.monotonic())))
                                 part = reader.read1(min(65536, int(length_text) - len(payload)))
                                 if not part:
                                     raise ConnectionError("Incomplete capture block")
@@ -198,6 +235,16 @@ class RigolScope:
                 generator_snapshot = generator_reader() if generator_reader is not None else None
                 if generator_snapshot is not None and generator_snapshot["status"] != "ok":
                     warnings.append(f"Generator configuration readback failed: {generator_snapshot['error']}")
+                if require_latency_inputs and (generator_snapshot is None or generator_snapshot["status"] != "ok"):
+                    raise ValueError("Latency capture requires verified generator frequency and amplitude readback")
+                if require_latency_inputs:
+                    selected = generator_snapshot.get("selectedChannel")
+                    source = next((entry for entry in generator_snapshot["channels"] if entry["channel"] == selected), None)
+                    if source is None or source["output"] not in ("ON", "1") or not source["waveform"].startswith(("SQU", "PULS")):
+                        raise ValueError("Latency capture needs the selected generator channel ON with square/pulse output")
+                    amplitude = source.get("amplitudeVpp")
+                    if source.get("amplitudeUnit") != "VPP" or type(amplitude) not in (int, float) or not math.isfinite(amplitude):
+                        raise ValueError("Latency capture needs generator amplitude in Vpp")
                 enabled = []
                 for channel in range(1, 5):
                     displayed = query(f":CHANnel{channel}:DISPlay?").upper()
@@ -207,6 +254,8 @@ class RigolScope:
                         raise ValueError(f"Invalid CH{channel} display state: {displayed}")
                 if not enabled:
                     raise ValueError("No analog channels are enabled; enable a scope channel before saving")
+                if require_latency_inputs and enabled != [1, 2, 3, 4]:
+                    raise ValueError("Latency capture requires all four scope channels enabled")
                 depth_value = float(query(":ACQuire:MDEPth?"))
                 if not math.isfinite(depth_value) or not depth_value.is_integer() or not 1 <= depth_value <= MAX_CAPTURE_POINTS:
                     raise ValueError("Cannot determine the full acquired memory depth; export aborted")
@@ -217,13 +266,18 @@ class RigolScope:
                 # A display request occasionally stalls on this firmware. Keep
                 # its binary response on a separate short-lived connection so a
                 # timed-out screenshot cannot poison the waveform reader.
+                screenshot = None
                 for attempt in range(3):
                     try:
                         screenshot = self.capture_image()
                         break
                     except (OSError, ValueError, EOFError) as error:
                         if attempt == 2:
-                            raise ConnectionError(f"SCPI screenshot failed at :DISPlay:DATA? JPG after 3 fresh connections: {str(error) or error.__class__.__name__}") from error
+                            warning = (f"Screenshot missing: SCPI :DISPlay:DATA? JPG failed after 3 fresh connections: "
+                                       f"{str(error) or error.__class__.__name__}")
+                            warnings.append(warning)
+                            logging.warning("%s; continuing full-memory CSV export", warning)
+                            break
                         logging.warning('Scope screenshot attempt %d/3 failed: %s; retrying on a fresh connection', attempt + 1, error)
                         time.sleep(0.1)
                 previous = {}
@@ -250,7 +304,11 @@ class RigolScope:
                     send(":WAVeform:FORMat ASCii")
                     if query(":WAVeform:MODE?").upper() != "RAW" or query(":WAVeform:FORMat?").upper() not in ("ASC", "ASCII"):
                         raise ValueError("Scope did not accept RAW ASCII memory export")
-                    emit({"state": "capture-start", "capture": {**capture, "screenshotJpeg": base64.b64encode(screenshot).decode("ascii")}})
+                    capture["screenshotStatus"] = "saved" if screenshot is not None else "missing"
+                    start_capture = {**capture}
+                    if screenshot is not None:
+                        start_capture["screenshotJpeg"] = base64.b64encode(screenshot).decode("ascii")
+                    emit({"state": "capture-start", "capture": start_capture})
                     for channel in enabled:
                         send(f":WAVeform:SOURce CHANnel{channel}")
                         send(":WAVeform:STARt 1")
@@ -296,7 +354,7 @@ class RigolScope:
                                 else:
                                     send(":WAVeform:DATA?")
                                     try:
-                                        samples_text = response(2 * 1024 * 1024).decode("ascii").strip().rstrip(",")
+                                        samples_text = response(2 * 1024 * 1024, CAPTURE_WAVEFORM_RESPONSE_TIMEOUT_SECONDS).decode("ascii").strip().rstrip(",")
                                     except (OSError, EOFError) as error:
                                         # Discard the poisoned socket and resume only the
                                         # uncommitted range, after checking the stopped
@@ -333,6 +391,7 @@ class RigolScope:
                                                 or float(query(f":CHANnel{channel}:OFFSet?")) != info["offsetVolts"]):
                                             raise RuntimeError("Waveform metadata changed while reconnecting; export aborted")
                                         capture.setdefault("transportReconnects", []).append({"channel": channel, "start": start, "stop": stop, "attempt": attempt + 2})
+                                        warnings.append(f"CH{channel} waveform read stalled; reconnected and verified stopped memory before retry {attempt + 2}")
                                         logging.warning('Reconnected SCPI after waveform read failure at CH%d %d-%d; retrying the uncommitted range', channel, start, stop)
                                         continue
                                     samples = [value.strip() for value in samples_text.split(",")]
@@ -409,6 +468,14 @@ class RigolScope:
         depth = command.get("memoryDepth")
         if depth is not None and (type(depth) is not int or depth not in (10000, 100000, 1000000)):
             raise ValueError("Acquisition memory depth must be 10000, 100000, or 1000000 points")
+        exact_sample_rate = command.get("exactSampleRate")
+        four_cycle_capture = command.get("fourCycleCapture")
+        if four_cycle_capture is not None and (four_cycle_capture is not True or depth is not None
+                                               or exact_sample_rate is not None):
+            raise ValueError("Four-cycle mode cannot be combined with fixed depth or exact sample rate")
+        if exact_sample_rate is not None and (type(exact_sample_rate) is not int
+                                              or exact_sample_rate != 50_000_000 or depth is not None):
+            raise ValueError("Exact sample rate must be 50 MSa/s without a fixed memory depth")
         deadline = time.monotonic() + 10
         with socket.create_connection((self.ip, self.port), timeout=self.timeout_s) as connection:
             with connection.makefile("rb") as reader:
@@ -453,6 +520,24 @@ class RigolScope:
                 elif action == "stop":
                     sent = ":STOP"
                 applied_depth = None
+                if four_cycle_capture and sent in (":RUN", ":SINGle"):
+                    send(":TIMebase:MAIN:SCALe 4e-5")
+                    if query("*OPC?") != "1" or not math.isclose(
+                            float(query(":TIMebase:MAIN:SCALe?")), 4e-5, rel_tol=1e-6):
+                        raise RuntimeError("Scope did not accept the 40 us/div four-cycle timebase")
+                    depth = 10000
+                required_rate = (10_000_000 if four_cycle_capture else exact_sample_rate)
+                if exact_sample_rate is not None and sent in (":RUN", ":SINGle"):
+                    # Run 32_1 established 50 MSa/s with 20 us/div and 10k
+                    # points. Never silently overwrite an explicitly applied
+                    # timebase such as 40 us/div for a four-cycle display.
+                    current_scale = float(query(":TIMebase:MAIN:SCALe?"))
+                    if not math.isfinite(current_scale) or not math.isclose(
+                            current_scale, 2e-5, rel_tol=1e-6):
+                        raise ValueError(f"Exact 50 MSa/s requires 20 us/div in the verified setup, "
+                                         f"but the scope is at {current_scale * 1e6:g} us/div. "
+                                         "The timebase was preserved; choose which display/acquisition setting to use")
+                    depth = 10000
                 if sent in (":RUN", ":SINGle") and depth is not None:
                     # Set depth only before an explicitly requested new acquisition.
                     # Saving/pausing an existing record must never resize its memory.
@@ -480,9 +565,26 @@ class RigolScope:
                         raise RuntimeError("Scope did not accept Single trigger mode")
                 else:
                     after = before
+                actual_rate = float(query(":ACQuire:SRATe?"))
+                if required_rate is not None and sent in (":RUN", ":SINGle"):
+                    # A stopped MHO5054 can report the previous capture's rate
+                    # even after timebase/depth readback. Check only after start.
+                    for _ in range(15):
+                        if actual_rate == required_rate:
+                            break
+                        time.sleep(0.1)
+                        actual_rate = float(query(":ACQuire:SRATe?"))
+                if not math.isfinite(actual_rate) or actual_rate <= 0:
+                    raise ValueError("Invalid scope sample-rate readback")
+                if required_rate is not None and sent in (":RUN", ":SINGle") and actual_rate != required_rate:
+                    send(":STOP")
+                    stopped = status()
+                    raise RuntimeError(f"Scope reported {actual_rate:g} Sa/s after starting, not exactly {required_rate:g} Sa/s; "
+                                       f"STOP requested (status {stopped}). Do not use this capture")
                 return {"acquisition": {"identity": identity, "triggerStatusBefore": before,
                                         "triggerStatus": after, "command": sent,
                                         "memoryDepth": applied_depth,
+                                        "sampleRate": actual_rate,
                                         "sampledAt": time.time()}, "mismatches": []}
 
     def configure(self, command: dict) -> dict:
@@ -733,7 +835,70 @@ class RigolGenerator:
 class ScopeCaptureStore:
     """Stream one complete capture into an exclusive local run directory."""
 
-    def __init__(self, root: Path, threshold: object, trial: object = None) -> None:
+    @staticmethod
+    def latency_name_part(value: float) -> str:
+        """Format a decimal setting for a Windows-safe run name."""
+        from decimal import Decimal
+        number = Decimal(str(value))
+        return format(number, "f").rstrip("0").rstrip(".").replace(".", "p") if number % 1 else format(number, "f").split(".")[0]
+
+    @classmethod
+    def pga_run_label(cls, settings: dict) -> str:
+        """Use verified CH0 gain and generator readback in the run name."""
+        if not isinstance(settings, dict):
+            raise ValueError("PGA readback is required")
+        code = settings.get("gainCode")
+        if (settings.get("chipChannel") != 1 or type(code) is not int or not 0 <= code <= 15
+                or settings.get("channelEnabled") is not True or settings.get("toutSelect") != 5
+                or settings.get("samplePd") != 1):
+            raise ValueError("PGA capture requires verified CH1 gain and continuous VOUT monitor")
+        return f"pga_CH1_G{code:X}"
+
+    @classmethod
+    def pga_generator_label(cls, generator: dict) -> str:
+        if not isinstance(generator, dict) or generator.get("status") != "ok":
+            raise ValueError("PGA capture needs generator readback for frequency and Vpp naming")
+        selected = generator.get("selectedChannel")
+        channel = next((item for item in generator.get("channels", []) if item.get("channel") == selected), None)
+        if not channel or channel.get("output") not in ("ON", "1") or channel.get("amplitudeUnit") != "VPP":
+            raise ValueError("PGA generator channel must be ON and report Vpp amplitude")
+        frequency, amplitude = channel.get("frequencyHz"), channel.get("amplitudeVpp")
+        if (type(frequency) not in (int, float) or type(amplitude) not in (int, float)
+                or not math.isfinite(frequency) or not math.isfinite(amplitude)
+                or frequency <= 0 or amplitude <= 0):
+            raise ValueError("Invalid PGA generator frequency or Vpp readback")
+        return f"{cls.latency_name_part(frequency / 1_000_000)}MHz_{cls.latency_name_part(amplitude)}Vpp"
+
+    @staticmethod
+    def validate_pga_readback(settings: dict) -> None:
+        if (not isinstance(settings, dict) or settings.get("chipChannel") != 1
+                or type(settings.get("gainCode")) is not int or not 0 <= settings["gainCode"] <= 15
+                or settings.get("channelEnabled") is not True
+                or type(settings.get("ch1CtrlReadback")) is not int
+                or ((settings["ch1CtrlReadback"] >> 2) & 15) != settings["gainCode"]
+                or (settings["ch1CtrlReadback"] & 1) != 1
+                or type(settings.get("glbCtrl0Readback")) is not int
+                or ((settings["glbCtrl0Readback"] >> 13) & 7) != 5
+                or type(settings.get("glbCtrl1Readback")) is not int
+                or ((settings["glbCtrl1Readback"] >> 11) & 1) != 1
+                or settings.get("toutSelect") != 5 or settings.get("samplePd") != 1):
+            raise ValueError("PGA capture requires verified CH1 gain and continuous VOUT monitor")
+
+    def __init__(self, root: Path, threshold: object, trial: object = None,
+                 test_type: str = "threshold", latency_settings: dict = None, chip_threshold: int = None,
+                 pga_settings: dict = None, pga_generator: dict = None) -> None:
+        if test_type not in ("threshold", "demo", "latency", "pga"):
+            raise ValueError("Invalid capture test type")
+        if test_type == "latency":
+            if not isinstance(latency_settings, dict) or set(latency_settings) != {"frequencyHz", "amplitudeVpp", "thresholdMillivolts"}:
+                raise ValueError("Latency frequency, amplitude, and threshold are required")
+            for key, value in latency_settings.items():
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    raise ValueError(f"Invalid latency setting: {key}")
+            if not 1 <= latency_settings["frequencyHz"] <= 50_000_000 or not .001 <= latency_settings["amplitudeVpp"] <= 20 or not 0 < latency_settings["thresholdMillivolts"] <= 20_000:
+                raise ValueError("Latency settings out of range")
+        if test_type != "threshold" and threshold != test_type:
+            raise ValueError("Capture label does not match test type")
         if not isinstance(threshold, str):
             raise ValueError("A threshold/code is required")
         threshold = threshold.strip()
@@ -744,7 +909,16 @@ class ScopeCaptureStore:
             raise ValueError("Trial must be an integer from 1 to 999999, or blank")
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
-        prefix = f"{threshold}_".casefold()
+        run_label = threshold
+        if test_type == "latency":
+            frequency_mhz = self.latency_name_part(latency_settings["frequencyHz"] / 1_000_000)
+            amplitude_vpp = self.latency_name_part(latency_settings["amplitudeVpp"])
+            threshold_mv = self.latency_name_part(latency_settings["thresholdMillivolts"])
+            run_label = f"latency_{frequency_mhz}MHz_{amplitude_vpp}Vpp_{threshold_mv}mV"
+        if test_type == "pga":
+            self.validate_pga_readback(pga_settings)
+            run_label = f"{self.pga_run_label(pga_settings)}_{self.pga_generator_label(pga_generator)}"
+        prefix = f"{run_label}_".casefold()
         names = [entry.name.casefold() for entry in self.root.iterdir()]
         maximum = 0
         for name in names:
@@ -756,7 +930,7 @@ class ScopeCaptureStore:
         while True:
             if number > 999999:
                 raise ValueError("Trial numbers for this threshold are exhausted")
-            base_name = f"{threshold}_{number}"
+            base_name = f"{run_label}_{number}"
             lower = base_name.casefold()
             if any(name == lower or name.startswith(lower + ".") or name.startswith(lower + "_") for name in names):
                 raise ValueError("A record already exists for this threshold and trial")
@@ -772,6 +946,10 @@ class ScopeCaptureStore:
         self.directory = directory
         self.base_name = base_name
         self.threshold = threshold
+        self.test_type = test_type
+        self.latency_settings = latency_settings
+        self.pga_settings = pga_settings
+        self.chip_threshold = chip_threshold
         self.trial = number
         self.header = None
         self.channels = {}
@@ -804,16 +982,20 @@ class ScopeCaptureStore:
                     or any(type(channel) is not int or channel not in (1, 2, 3, 4) for channel in enabled)
                     or len(set(enabled)) != len(enabled)):
                 raise ValueError("Invalid full-memory capture header")
-            image = base64.b64decode(header["screenshotJpeg"], validate=True)
-            if not image.startswith(b"\xff\xd8\xff"):
+            encoded_image = header.get("screenshotJpeg")
+            image = base64.b64decode(encoded_image, validate=True) if encoded_image is not None else None
+            if image is not None and not image.startswith(b"\xff\xd8\xff"):
                 raise ValueError("Invalid capture JPEG")
+            if image is None and header.get("screenshotStatus") != "missing":
+                raise ValueError("Missing screenshot status")
             self.header = {key: value for key, value in header.items() if key != "screenshotJpeg"}
-            filename = f"{self.base_name}.jpg"
-            with (self.directory / filename).open("xb") as stream:
-                stream.write(image)
-                stream.flush()
-                os.fsync(stream.fileno())
-            self.files.append(filename)
+            if image is not None:
+                filename = f"{self.base_name}.jpg"
+                with (self.directory / filename).open("xb") as stream:
+                    stream.write(image)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                self.files.append(filename)
             return
         if self.header is None:
             raise ValueError("Missing full-memory capture header")
@@ -844,7 +1026,13 @@ class ScopeCaptureStore:
         self.writer.write(csv)
         progress["received"] += points
 
-    def finish(self, capture: dict, build: str) -> dict:
+    def finish(self, capture: dict, build: str, assessment: dict = None) -> dict:
+        if self.test_type == "latency" and (capture.get("enabledChannels") != [1, 2, 3, 4]
+                                             or not isinstance(capture.get("generator"), dict)
+                                             or capture["generator"].get("status") != "ok"):
+            raise ValueError("Latency capture requires four channels and generator readback")
+        if self.test_type == "pga" and self.pga_generator_label(capture.get("generator")) not in self.base_name:
+            raise ValueError("Generator settings changed during PGA capture; incomplete record retained")
         if (self.header is None or capture.get("mode") != "raw"
                 or capture.get("memoryDepth") != self.header["memoryDepth"]
                 or len(capture.get("channels", [])) != len(self.header["enabledChannels"])
@@ -856,13 +1044,23 @@ class ScopeCaptureStore:
         self.close_channel()
         metadata = {
             **capture, "schemaVersion": 3, "complete": True, "threshold": self.threshold,
+            "testType": self.test_type, "latencySettings": self.latency_settings,
+            "pgaSettings": self.pga_settings,
+            "chipThresholdMillivolts": self.chip_threshold,
             "trial": self.trial, "build": build, "savedAt": time.time(),
             "bridgeBuild": BRIDGE_BUILD,
             "captureTime": datetime.fromtimestamp(capture["capturedAt"], timezone.utc).isoformat(),
             "savedTime": datetime.now(timezone.utc).isoformat(),
             "savedPath": str(self.directory), "files": list(self.files),
         }
+        if assessment is not None:
+            metadata["assessment"] = assessment
         metadata.pop("screenshotJpeg", None)
+        if self.test_type == "latency":
+            try:
+                metadata["latencyAnalysis"] = analyze_latency(self.directory, self.base_name, metadata)
+            except (OSError, ValueError, TypeError) as error:
+                metadata["latencyAnalysis"] = {"status": "error", "reason": str(error)}
         filename = f"{self.base_name}.json"
         with (self.directory / filename).open("x", encoding="utf-8") as stream:
             json.dump(metadata, stream, ensure_ascii=False, indent=2, allow_nan=False)
@@ -871,7 +1069,9 @@ class ScopeCaptureStore:
         self.files.append(filename)
         self.marker.unlink()
         return {**capture, "savedPath": str(self.directory), "baseName": self.base_name,
-                "trial": self.trial, "threshold": self.threshold, "files": list(self.files)}
+                "trial": self.trial, "threshold": self.threshold, "files": list(self.files),
+                "assessment": assessment, "testType": self.test_type,
+                "latencyAnalysis": metadata.get("latencyAnalysis")}
 
     def fail(self, error: Exception, stage: str) -> None:
         """Keep enough diagnostics beside partial data without marking it complete."""
@@ -1561,6 +1761,40 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
                     command = json.loads(payload.decode("utf-8"))
                     if not isinstance(command, dict):
                         raise ValueError("Scope command must be a JSON object")
+                    if command.get("type") == "capture-assess":
+                        stage = 'assessing saved CSV files'
+                        latest = command.get("latest") is True
+                        if command.get("latest") is not None and command.get("latest") is not True:
+                            raise ValueError("Invalid latest-run selection")
+                        root = self.bridge.runs_directory.resolve()
+                        base_name = latest_assessable_run(root) if latest else command.get("baseName")
+                        if (command.get("protocol") != 1 or not isinstance(base_name, str)
+                                or not re.fullmatch(r"[A-Za-z0-9._-]{1,90}", base_name)
+                                or base_name.endswith((".", " ")) or base_name in (".", "..")):
+                            raise ValueError("Invalid saved run name")
+                        directory = (root / base_name).resolve()
+                        if directory.parent != root or not directory.is_dir():
+                            raise ValueError("Saved run was not found in the default runs folder")
+                        assessment = analyze_capture(directory, base_name)
+                        client.send_json({"type": "scope-control", "state": "ok",
+                                          "assessment": assessment, "baseName": base_name})
+                        continue
+                    if command.get("type") == "latency-assess":
+                        stage = 'assessing saved latency CSV files'
+                        base_name = command.get("baseName")
+                        if (command.get("protocol") != 1 or not isinstance(base_name, str)
+                                or not re.fullmatch(r"latency_(?:[1-9]\d{0,5}|\d+(?:p\d+)?MHz_\d+(?:p\d+)?Vpp_\d+(?:p\d+)?mV_[1-9]\d{0,5})", base_name)):
+                            raise ValueError("Invalid latency run name")
+                        root = self.bridge.runs_directory.resolve()
+                        directory = (root / base_name).resolve()
+                        if directory.parent != root or not directory.is_dir() or (directory / "INCOMPLETE.txt").exists():
+                            raise ValueError("Complete latency run not found")
+                        if not all((directory / f"{base_name}_CH{channel}.csv").is_file() for channel in (1, 2, 3, 4)):
+                            raise ValueError("Latency run must contain four channel CSV files")
+                        assessment = analyze_latency(directory, base_name)
+                        client.send_json({"type": "scope-control", "state": "ok",
+                                          "latencyAnalysis": assessment, "baseName": base_name})
+                        continue
                     ip = str(command.get("ip", self.bridge.scope_ip)).strip()
                     ipaddress.ip_address(ip)
                     port = command.get("port", self.bridge.scope_port)
@@ -1579,11 +1813,21 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
                                                              'capturedAt': time.time()}})
                             continue
                         if command.get("type") == "capture-save":
+                            test_type = command.get("testType", "threshold")
+                            latency_settings = command.get("latencySettings")
+                            if test_type not in ("threshold", "demo", "latency", "pga"):
+                                raise ValueError("Invalid capture test type")
                             if command.get("protocol") == 3 and command.get("destination") == "bridge":
                                 # The browser never supplies an arbitrary filesystem path.
                                 # Validate/reserve the run before stopping the instrument.
                                 stage = 'creating capture directory'
-                                store = ScopeCaptureStore(self.bridge.runs_directory, command.get("threshold"), command.get("trial"))
+                                pga_generator = None
+                                if test_type == "pga":
+                                    reader = self.capture_generator_reader(command)
+                                    pga_generator = reader() if reader is not None else None
+                                store = ScopeCaptureStore(self.bridge.runs_directory, command.get("threshold"), command.get("trial"),
+                                                          test_type, latency_settings, command.get("chipThresholdMillivolts"),
+                                                          command.get("pgaSettings"), pga_generator)
                                 saved_path = str(store.directory)
                                 try:
                                     def save_event(event):
@@ -1599,7 +1843,9 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
                                     client.send_json({'type': 'scope-control', 'state': 'capture-progress',
                                                       'event': 'capture-preparing', 'savedPath': saved_path,
                                                       'baseName': store.base_name, 'trial': store.trial})
-                                    capture = scope.capture_stopped(emit=save_event, generator_reader=self.capture_generator_reader(command))
+                                    capture = scope.capture_stopped(emit=save_event, generator_reader=self.capture_generator_reader(command),
+                                                                    require_latency_inputs=test_type == "latency")
+                                    store.close_channel()
                                     stage = 'finalizing capture files'
                                     result = store.finish(capture, str(command.get("build", ""))[:100])
                                     client.send_json({"type": "scope-control", "state": "ok", "capture": result})
@@ -1617,6 +1863,8 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
                                 continue
                             if command.get("protocol") != 2:
                                 raise ValueError("Full memory export requires the updated page; refresh the page and retry")
+                            if test_type in ("latency", "pga"):
+                                raise ValueError("Latency and PGA capture require the default bridge runs folder")
                             sequence = 0
                             def emit(event):
                                 nonlocal sequence
@@ -1637,7 +1885,8 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
                                         raise ValueError("Invalid capture write acknowledgement")
                                     break
                             try:
-                                capture = scope.capture_stopped(emit=emit, generator_reader=self.capture_generator_reader(command))
+                                capture = scope.capture_stopped(emit=emit, generator_reader=self.capture_generator_reader(command),
+                                                                require_latency_inputs=test_type == "latency")
                             finally:
                                 client.connection.settimeout(None)
                             client.send_json({"type": "scope-control", "state": "ok", "capture": capture})

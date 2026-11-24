@@ -8,7 +8,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sivy ASC Register Console</title>
   <link rel="icon" type="image/svg+xml" href="./assets/sivy_logo.svg?v=20260629-logo">
-  <link rel="stylesheet" href="./styles.css?v=20261117-capture-10k">
+  <link rel="stylesheet" href="./styles.css?v=20261119-pga-monitor">
 </head>
 <body>
   <main class="shell">
@@ -271,7 +271,9 @@
             <div class="scope-timebase-row">
               <label for="scopeAcquisitionPoints">后续采集点数（每通道）</label>
               <select id="scopeAcquisitionPoints">
-                <option value="10000" selected>1 万点（默认，脉冲有无测试）</option>
+                <option value="four-cycles" selected>四周期 · 10 MSa/s（40 µs/div，1 万点）</option>
+                <option value="10000">1 万点</option>
+                <option value="sample-rate-50m">50 MSa/s（20 µs/div，约两周期）</option>
                 <option value="100000">10 万点（较多波形细节）</option>
                 <option value="1000000">100 万点（精细波形）</option>
                 <option value="preserve">保持仪器设置</option>
@@ -283,7 +285,7 @@
               <button id="scopeAcquisitionReadBtn" type="button">读取采集状态</button>
             </div>
             <p class="scope-settings-note">Run/Stop 按仪器当前状态切换；Single 等待一次触发后停止，不会强制触发。状态为点击时回读。</p>
-            <p class="scope-settings-note">点数在本页启动新采集或 Single 前写入并回读；切换选项不会立即操作仪器。暂停和保存保留当前记录的全部原始点。1 万点适合当前约 120 ns 主脉冲的有无判断，不适合精确测宽或数纳秒尖峰；改变时基或脉冲变窄后需重新确认。</p>
+            <p class="scope-settings-note">四周期模式设置 40 µs/div、每通道 1 万点，启动后严格回读 10 MSa/s；不符合会停止并报错。50 MSa/s 模式使用 20 µs/div、1 万点，屏幕约两周期。MSa/s 是采样率，不是存储点数。切换选项本身不操作仪器；保存不改变已有采集。</p>
             <p id="scopeAcquisitionStatus" class="scope-settings-status idle" role="status" aria-live="polite">采集状态尚未读取。</p>
           </section>
           <section id="scopeSettings" class="scope-settings" aria-labelledby="scopeSettingsTitle">
@@ -311,24 +313,48 @@
               </div>
               <button id="scopeTimebaseApplyBtn" type="button">应用主时基</button>
             </div>
-            <p class="scope-settings-note">偏移单位为电压，0 为零偏移，正负方向与仪器面板一致。仅点击应用才会写入，并回读实际值；可设置范围取决于探头倍率和输入阻抗。</p>
-            <p id="scopeSettingsStatus" class="scope-settings-status idle" role="status" aria-live="polite">CH2–CH4 已填入固定默认值，尚未写入仪器。点击应用通道才会生效；读取全部设置会显示仪器实际值。</p>
+            <p class="scope-settings-note">10 kHz 信号每周期 100 µs；十格显示四周期应设 40 µs/div。请选择 µs/div 单位并输入 40，点击“应用主时基”，再看下方回读状态。偏移单位为电压，0 为零偏移，正负方向与仪器面板一致。</p>
+            <p id="scopeSettingsStatus" class="scope-settings-status idle" role="status" aria-live="polite">CH1–CH4 已填入默认值（CH1 与 CH2 相同），尚未写入仪器。点击应用通道才会生效。</p>
+          </section>
+          <section id="scopeChipThreshold" class="scope-settings" aria-labelledby="scopeChipThresholdTitle">
+            <div class="scope-settings-heading"><h3 id="scopeChipThresholdTitle">芯片 CH1 阈值</h3></div>
+            <div id="scopeChipThresholdField" class="scope-timebase-row"></div>
+            <div class="button-row">
+              <button id="scopeChipThresholdReadBtn" type="button">读取当前阈值</button>
+              <button id="scopeChipThresholdApplyBtn" type="button">设置 CH1 阈值</button>
+              <button id="scopeChipThresholdNextBtn" type="button" class="primary">下一个阈值（+8 mV）</button>
+            </div>
+            <p id="scopeChipThresholdStatus" class="scope-settings-status idle" role="status" aria-live="polite">连接芯片后读取实际 CH1 阈值；写入只修改 VTH 位并回读确认。</p>
           </section>
           <section id="scopeCapture" class="scope-settings" aria-labelledby="scopeCaptureTitle">
-            <div class="scope-settings-heading"><h3 id="scopeCaptureTitle">阈值测试记录</h3></div>
+            <div class="scope-settings-heading"><h3 id="scopeCaptureTitle">示波器测试记录</h3></div>
             <div class="scope-capture-fields">
-              <label>测试阈值 / 码值<input id="scopeCaptureThreshold" type="text" maxlength="80" placeholder="必填，例如 32mV 或 0x04" autocomplete="off"></label>
+              <label>测试类型<select id="scopeCaptureType"><option value="threshold">测试阈值</option><option value="demo">输出演示</option><option value="latency">输出延时</option><option value="pga">CH1 PGA 增益观察</option></select></label>
               <label>测试次数 x<input id="scopeCaptureTrial" type="number" min="1" step="1" max="999999" placeholder="留空自动编号" autocomplete="off"></label>
+            </div>
+            <div id="scopeLatencyOptions" class="scope-capture-fields" hidden>
+              <label>方波频率（MHz，可修改）<input id="scopeLatencyFrequencyMHz" type="number" min="0.000001" step="any" value="2.5"></label>
+              <label>方波幅值（Vpp，可修改）<input id="scopeLatencyAmplitudeVpp" type="number" min="0.001" step="any" value="2"></label>
+              <label>差分下降幅度门槛（mV，可修改）<input id="scopeLatencyThresholdMv" type="number" min="0.001" max="20000" step="any" value="1248"></label>
+              <p class="scope-settings-note">延时测试的三个输入框是本次记录和计算参数，不会自动设置发生器。请先在发生器设置 2.5 MHz 方波、2 Vpp，检查实际回读；CH1/CH2 接输入差分正/负，CH3/CH4 接输出差分脉冲正/负。示波器请手动设置足够高的采样率并采集至少 5 个周期。</p>
             </div>
             <div class="button-row scope-capture-actions">
               <button id="scopeCaptureDefaultBtn" type="button">使用默认 runs 文件夹</button>
               <button id="scopeCaptureFolderBtn" type="button">选择其他保存文件夹</button>
-              <button id="scopeCaptureSaveBtn" type="button" class="primary">暂停并保存当前数据</button>
+              <button id="scopeCaptureSaveBtn" type="button" class="primary">暂停并保存数据</button>
             </div>
-            <p id="scopeCaptureFolder" class="scope-settings-note">默认保存文件夹（数据桥所在电脑）：D:\时维\ASC-Web-Console\runs</p>
-            <p class="scope-settings-note">运行中会先暂停；已暂停也可直接保存，无需先连接 BLE 或实时画面。保存已开启模拟通道的完整采集内存数据 CSV、截图和测试信息，保存后保持暂停。数据量大时会分块写入并显示进度，请勿操作示波器或关闭页面。次数留空按同阈值最大编号加一；已有记录不会覆盖。阈值仅用于命名。</p>
-            <p class="scope-settings-note">每次暂停后回读信号发生器 CH1、CH2 的实际配置，写入同一 JSON 测试记录；读取失败会记录原因并提示，示波器数据仍保存。</p>
-            <p id="scopeCaptureStatus" class="scope-settings-status idle" role="status" aria-live="polite">填写阈值后保存；阈值与次数均无默认值。</p>
+            <div class="scope-capture-fields scope-assess-fields">
+              <label>已保存记录名<input id="scopeReanalyzeName" type="text" maxlength="90" placeholder="例如 32_1" autocomplete="off"></label>
+              <div class="button-row">
+                <button id="scopeReanalyzeBtn" type="button" class="primary">按记录名判定</button>
+                <button id="scopeAssessLatestBtn" type="button">判定最新记录</button>
+              </div>
+            </div>
+            <p id="scopeCaptureFolder" class="scope-settings-note">默认保存文件夹（数据桥所在电脑）：D:\ASC-Web-Console\runs</p>
+            <p id="scopeCaptureHelp" class="scope-settings-note">阈值测试按“阈值mV_次数”命名，例如 32_1；延时测试文件夹包含频率、幅值和阈值，例如 latency_2p5MHz_2Vpp_1248mV_1。两类记录在文件名上可直接区分。</p>
+            <p id="scopeCaptureStatus" class="scope-settings-status idle" role="status" aria-live="polite">连接芯片后保存；每次保存自动回读 CH1 阈值，次数可留空。</p>
+            <p id="scopePulseVerdict" class="scope-settings-status idle" role="status" aria-live="polite">点击判定后显示上下脉冲数量与平均触发电压。</p>
+            <p id="scopeLatencyResult" class="scope-settings-status idle" role="status" aria-live="polite" hidden></p>
           </section>
           <div class="instrument-notice">
             <strong>RIGOL MHO 5054 · 192.168.110.10</strong>
@@ -336,6 +362,43 @@
           </div>
         </section>
       </div>
+    </section>
+
+    <section id="scopeAnalogMonitor" class="panel scope-analog-monitor" aria-labelledby="scopeAnalogTitle">
+      <div class="panel-head"><h2 id="scopeAnalogTitle">CH1 PGA 增益测试 · VOUT 模拟监控</h2></div>
+      <p class="scope-settings-note">在此选择 CH1 PGA_GAIN 并点击“应用 CH1 PGA 并回读”，只写增益位；再选择通道1监控及连续波形模式，点击“应用并回读监控模式”。下方 ASC 四通道配置也可设置 CH1，但会写入该通道其他可写位域。示波器接芯片 VOUT 引脚观察。切换下拉框本身不会写入芯片。VOUT 是内部 VDIFF 监控节点，不能直接视为已校准的 PGA 输出。</p>
+      <div class="scope-capture-fields">
+        <label>芯片 CH1 PGA_GAIN（只修改 bits 5:2）
+          <select id="scopePgaGainSelect">
+            <option value="0">0x0：0.5x</option><option value="1">0x1：0.667x</option>
+            <option value="2">0x2：0.8x</option><option value="3" selected>0x3：1x</option>
+            <option value="4">0x4：1.333x</option><option value="5">0x5：2x</option>
+            <option value="6">0x6：2.667x</option><option value="7">0x7：4x</option>
+            <option value="8">0x8：0.25x（低噪声档）</option><option value="9">0x9：0.333x（低噪声档）</option>
+            <option value="10">0xA：0.4x（低噪声档）</option><option value="11">0xB：0.5x（低噪声档）</option>
+            <option value="12">0xC：0.667x（低噪声档）</option><option value="13">0xD：1x（低噪声档）</option>
+            <option value="14">0xE：1.333x（低噪声档）</option><option value="15">0xF：2x（低噪声档）</option>
+          </select>
+        </label>
+      </div>
+      <div class="button-row scope-capture-actions">
+        <button id="scopePgaReadBtn" type="button">读取 CH1 PGA 档位</button>
+        <button id="scopePgaApplyBtn" type="button">应用 CH1 PGA 并回读</button>
+      </div>
+      <p id="scopePgaStatus" class="scope-settings-status idle" role="status" aria-live="polite">选择档位后点击应用才会写入芯片；这里只修改 CH1_CTRL 的 PGA_GAIN 位域。</p>
+      <div class="scope-capture-fields">
+        <label>VDIFF 监控输出 TOUT_SEL [0x00 bits 15:13]
+          <select id="scopeToutSelect"><option value="0">关闭 000b</option><option value="5">通道1 → VOUT 101b</option><option value="4" disabled>当前通道0 100b（只读）</option><option value="6" disabled>当前通道2 110b（只读）</option><option value="7" disabled>当前通道3 111b（只读）</option></select>
+        </label>
+        <label>采样控制 T_SAMP_PD [0x02 bit 11]
+          <select id="scopeSamplePd"><option value="0">正常采样 0</option><option value="1">连续波形观察 1</option></select>
+        </label>
+      </div>
+      <div class="button-row scope-capture-actions">
+        <button id="scopeAnalogReadBtn" type="button">读取芯片监控模式</button>
+        <button id="scopeAnalogApplyBtn" type="button">应用并回读监控模式</button>
+      </div>
+      <p id="scopeAnalogStatus" class="scope-settings-status idle" role="status" aria-live="polite">切换选项本身不会写芯片。T_SAMP_PD=1 时，资料称 VOUT 可连续观察输入变化、正常采样被抑制；测完请恢复 0 并关闭监控。</p>
     </section>
 
     <section class="panel channel-control-panel">
@@ -869,6 +932,6 @@
     </section>
   </main>
 
-  <script src="./app.js?v=20261117-capture-10k"></script>
+  <script src="./app.js?v=20261119-ch1-pga-capture"></script>
 </body>
 </html>
