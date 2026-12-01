@@ -32,6 +32,7 @@ const server = http.createServer((request, response) => {
       window.scopeHeartbeatReply = true;
       window.scopeNextReply = '';
       window.scopeTriggerStatus = 'RUN';
+      window.scopeSampleRate = 50_000_000;
       window.scopeActual = {
         timebaseSeconds: 0.001,
         channels: [1, 2, 3, 4].map((channel) => ({ channel, scaleVolts: channel / 10, offsetVolts: -channel / 100 })),
@@ -60,7 +61,12 @@ const server = http.createServer((request, response) => {
           }
           if (new URL(this.url).pathname === '/supply') {
             const settings = { channel: command.channel, voltage: command.voltage ?? 3.3, current: command.current ?? 0.1, output: command.enabled ?? false };
-            const data = JSON.stringify({ type: 'supply', state: 'ok', settings });
+            const measurement = command.type === 'read' ? {
+              channel: command.channel, measuredVoltageVolts: 3.28, measuredCurrentAmps: 0.08,
+              outputEnabled: settings.output, measuredAt: '2026-11-27T00:00:00+00:00',
+              source: 'SPD3303X measurement query', readbackKind: 'measured-output',
+            } : undefined;
+            const data = JSON.stringify({ type: 'supply', state: 'ok', settings, ...(measurement ? { measurement } : {}) });
             setTimeout(() => this.dispatchEvent(new MessageEvent('message', { data })), 100);
             return;
           }
@@ -77,8 +83,16 @@ const server = http.createServer((request, response) => {
             const sent = command.type === 'run-stop' ? (before === 'STOP' ? ':RUN' : ':STOP') : command.type === 'single' ? ':SINGle' : null;
             if (command.type === 'run-stop') window.scopeTriggerStatus = before === 'STOP' ? 'RUN' : 'STOP';
             if (command.type === 'single') window.scopeTriggerStatus = 'WAIT';
+            const started = [':RUN', ':SINGle'].includes(sent);
+            const presetDepth = command.fourCycleCapture || command.exactSampleRate ? 10000 : command.memoryDepth;
+            if (started && command.fourCycleCapture) {
+              window.scopeActual.timebaseSeconds = 40e-6;
+              window.scopeSampleRate = 10_000_000;
+            } else if (started && command.exactSampleRate) {
+              window.scopeSampleRate = command.exactSampleRate;
+            }
             const message = mode === 'error' ? { type: 'scope-control', state: 'error', message: 'Instrument timeout' }
-              : { type: 'scope-control', state: 'ok', action: command.type, acquisition: { triggerStatus: mode === 'invalid' ? 'invalid' : window.scopeTriggerStatus, triggerStatusBefore: before, command: sent, memoryDepth: mode === 'unverified-depth' ? null : [':RUN', ':SINGle'].includes(sent) ? command.memoryDepth ?? null : null } };
+              : { type: 'scope-control', state: 'ok', action: command.type, acquisition: { triggerStatus: mode === 'invalid' ? 'invalid' : window.scopeTriggerStatus, triggerStatusBefore: before, command: sent, memoryDepth: mode === 'unverified-depth' ? null : started ? presetDepth ?? null : null, sampleRate: mode === 'unverified-rate' ? 25_000_000 : window.scopeSampleRate } };
             const data = JSON.stringify(message);
             setTimeout(() => this.dispatchEvent(new MessageEvent('message', { data })), 100);
             return;
@@ -105,13 +119,13 @@ const server = http.createServer((request, response) => {
     });
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     await page.waitForFunction(() => document.querySelectorAll('#scopeChannelSettings tr').length === 4);
-    assert.equal(await page.locator('#scopeAcquisitionPoints').inputValue(), '10000');
+    assert.equal(await page.locator('#scopeAcquisitionPoints').inputValue(), 'four-cycles');
     assert.deepEqual(errors, []);
     assert.equal(await page.locator('#instrumentsOffBtn').innerText(), 'Disable outputs and stop acquisition');
     assert.match(await page.locator('.instruments-off .scope-settings-note').innerText(), /does not disconnect AC power/);
     assert.match(await page.locator('.instruments-off .scope-settings-note').innerText(), /none is configured/);
     assert.equal(/[\p{Script=Han}]/u.test(await page.locator('.instruments-off').innerText()), false);
-    assert.equal(await page.locator('#scopeCh1Scale').inputValue(), '');
+    assert.equal(await page.locator('#scopeCh1Scale').inputValue(), '100');
     assert.equal(await page.locator('#scopeCh4ApplyBtn').isEnabled(), true);
     assert.equal(await page.evaluate(() => scopeRequests.length), 0);
     // Expand in the document, retain the paused video frame, and keep wheel scrolling.
@@ -160,7 +174,7 @@ const server = http.createServer((request, response) => {
     await page.waitForFunction((before) => scrollY > before + 100, initialScroll);
     await page.locator('#scopeCh1Scale').fill('123');
     assert.equal(await page.locator('#scopeCh1Scale').inputValue(), '123');
-    await page.locator('#scopeCh1Scale').fill('');
+    await page.locator('#scopeCh1Scale').fill('100');
     await page.locator('#languageSelect').selectOption('zh');
     assert.equal(await page.locator('#scopeExpandBtn').innerText(), '恢复大小');
     await page.locator('#languageSelect').selectOption('en');
@@ -238,6 +252,7 @@ const server = http.createServer((request, response) => {
     });
     assert.deepEqual(nativeVideoResult, { encoded: 3, decoded: 3, width: 64 });
     const fixedDefaults = [
+      { channel: 1, scale: '100', scaleUnit: '0.001', offset: '-2.7', offsetUnit: '1', scaleVolts: 0.1, offsetVolts: -2.7 },
       { channel: 2, scale: '100', scaleUnit: '0.001', offset: '-2.7', offsetUnit: '1', scaleVolts: 0.1, offsetVolts: -2.7 },
       { channel: 3, scale: '1', scaleUnit: '1', offset: '-250', offsetUnit: '0.001', scaleVolts: 1, offsetVolts: -0.25 },
       { channel: 4, scale: '1', scaleUnit: '1', offset: '-2.6', offsetUnit: '1', scaleVolts: 1, offsetVolts: -2.6 },
@@ -249,11 +264,10 @@ const server = http.createServer((request, response) => {
         assert.equal(await page.locator(`#scopeCh${channel}Offset`).inputValue(), offset);
         assert.equal(await page.locator(`#scopeCh${channel}OffsetUnit`).inputValue(), offsetUnit);
       }
-      assert.equal(await page.locator('#scopeCh1Offset').inputValue(), '');
       assert.equal(await page.locator('#scopeTimebase').inputValue(), '');
     };
     await checkFixedDefaults();
-    assert.match(await page.locator('#scopeSettingsStatus').innerText(), /not been sent/);
+    assert.match(await page.locator('#scopeSettingsStatus').innerText(), /page defaults.*click Apply channel/);
     // Initial unit conversion must use the selected default unit.
     await page.locator('#scopeCh2OffsetUnit').selectOption('0.001');
     assert.equal(await page.locator('#scopeCh2Offset').inputValue(), '-2700');
@@ -286,6 +300,7 @@ const server = http.createServer((request, response) => {
     assert.equal(await page.locator('#supplyVoltage').inputValue(), '3.3');
     assert.equal(await page.locator('#supplyCurrent').inputValue(), '0.1');
     assert.match(await page.locator('#supplyOutputStatus').innerText(), /OFF/);
+    assert.match(await page.locator('#supplySummary').innerText(), /Measured output 3[.]280 V . 0[.]080 A/);
     await page.locator('#supplyVoltage').fill('1.8');
     await page.locator('#supplyCurrent').fill('0.05');
     await page.locator('#supplyApplyBtn').click();
@@ -376,7 +391,9 @@ const server = http.createServer((request, response) => {
     assert.match(await page.locator('#supplySummary').innerText(), /已回读确认 CH2 输出关闭/);
     assert.equal(await page.evaluate(() => {
       const panel = document.querySelector('.channel-control-panel');
-      return panel.previousElementSibling.matches('.workflow-panel') && panel.nextElementSibling.matches('.grid');
+      const workflow = document.querySelector('.workflow-panel');
+      return Boolean(workflow.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING)
+        && panel.nextElementSibling.matches('.grid');
     }), true);
     for (let channel = 0; channel < 4; channel++) {
       assert.equal(await page.locator(`#ch${channel}VthMv`).count(), 1);
@@ -384,8 +401,8 @@ const server = http.createServer((request, response) => {
     await page.locator('#ch0VthMv').evaluate((input) => { input.closest('details').open = true; });
     await page.locator('#ch0VthMv').fill('32');
     await page.locator('#ch0VthMv').dispatchEvent('input');
-    assert.match(await page.locator('#ch0PreviewRows').innerText(), /0x030D/i);
-    assert.equal(await page.locator('#scopeAcquisitionPoints').inputValue(), '10000');
+    assert.match(await page.locator('#ch0PreviewRows').innerText(), /0x040D/i);
+    assert.equal(await page.locator('#scopeAcquisitionPoints').inputValue(), 'four-cycles');
     for (const [button, status] of [['scopeAcquisitionReadBtn', 'RUN'], ['scopeRunStopBtn', 'STOP'], ['scopeRunStopBtn', 'RUN'], ['scopeSingleBtn', 'WAIT']]) {
       await page.locator(`#${button}`).click();
       assert.equal(await page.locator('#scopeCaptureSaveBtn').isDisabled(), true);
@@ -398,7 +415,11 @@ const server = http.createServer((request, response) => {
     assert.match(await page.locator('#scopeAcquisitionStatus').innerText(), /Waiting for trigger/);
     assert.equal(/[\p{Script=Han}]/u.test(await page.locator('#scopeAcquisition').innerText()), false);
     await page.locator('#languageSelect').selectOption('zh');
-    assert.equal(await page.evaluate(() => scopeRequests.filter((item) => item.command.type === 'single').at(-1).command.memoryDepth), 10000);
+    const fourCycleCommand = await page.evaluate(() => scopeRequests.filter((item) => item.command.type === 'single').at(-1).command);
+    assert.equal(fourCycleCommand.fourCycleCapture, true);
+    assert.equal('memoryDepth' in fourCycleCommand, false);
+    assert.equal('exactSampleRate' in fourCycleCommand, false);
+    assert.match(await page.locator('#scopeAcquisitionStatus').innerText(), /10.0 MSa\/s/);
     await page.locator('#scopeAcquisitionPoints').selectOption('100000');
     await page.locator('#scopeSingleBtn').click();
     await page.waitForFunction(() => !document.getElementById('scopeSingleBtn').disabled);
@@ -411,6 +432,18 @@ const server = http.createServer((request, response) => {
     await page.locator('#scopeSingleBtn').click();
     await page.waitForFunction(() => !document.getElementById('scopeSingleBtn').disabled);
     assert.equal(await page.evaluate(() => 'memoryDepth' in scopeRequests.filter((item) => item.command.type === 'single').at(-1).command), false);
+    await page.locator('#scopeAcquisitionPoints').selectOption('sample-rate-50m');
+    await page.locator('#scopeSingleBtn').click();
+    await page.waitForFunction(() => !document.getElementById('scopeSingleBtn').disabled);
+    const exactRateCommand = await page.evaluate(() => scopeRequests.filter((item) => item.command.type === 'single').at(-1).command);
+    assert.equal(exactRateCommand.exactSampleRate, 50_000_000);
+    assert.equal('memoryDepth' in exactRateCommand, false);
+    assert.equal('fourCycleCapture' in exactRateCommand, false);
+    assert.match(await page.locator('#scopeAcquisitionStatus').innerText(), /50.0 MSa\/s/);
+    await page.evaluate(() => { scopeNextReply = 'unverified-rate'; });
+    await page.locator('#scopeSingleBtn').click();
+    await page.waitForFunction(() => !document.getElementById('scopeSingleBtn').disabled);
+    assert.match(await page.locator('#scopeAcquisitionStatus').getAttribute('class'), /fail/);
     await page.locator('#scopeAcquisitionPoints').selectOption('10000');
     for (const mode of ['error', 'invalid']) {
       await page.evaluate((value) => { scopeNextReply = value; }, mode);
@@ -544,20 +577,20 @@ const server = http.createServer((request, response) => {
     await checkFixedDefaults();
     assert.equal(await page.evaluate(() => scopeRequests.length), 0);
     await page.locator('#languageSelect').selectOption('zh');
-    assert.match(await page.locator('#scopeSettingsStatus').innerText(), /尚未写入/);
+    assert.match(await page.locator('#scopeSettingsStatus').innerText(), /尚未写入仪器.*应用通道/);
     await page.locator('#scopeSettings').screenshot({ path: path.join(os.tmpdir(), 'asc-scope-fixed-defaults.png') });
     const beforePointChoice = await page.evaluate(() => scopeRequests.length);
     await page.locator('#scopeAcquisitionPoints').selectOption('100000');
     assert.equal(await page.evaluate(() => scopeRequests.length), beforePointChoice);
     await page.reload();
-    assert.equal(await page.locator('#scopeAcquisitionPoints').inputValue(), '10000');
+    assert.equal(await page.locator('#scopeAcquisitionPoints').inputValue(), 'four-cycles');
     assert.equal(await page.evaluate(() => scopeRequests.length), 0);
     await page.locator('#scopeAcquisitionPoints').selectOption('preserve');
     await page.reload();
-    assert.equal(await page.locator('#scopeAcquisitionPoints').inputValue(), '10000');
+    assert.equal(await page.locator('#scopeAcquisitionPoints').inputValue(), 'four-cycles');
     await page.locator('#scopeAcquisitionPoints').selectOption('10000');
     await page.reload();
-    assert.equal(await page.locator('#scopeAcquisitionPoints').inputValue(), '10000');
+    assert.equal(await page.locator('#scopeAcquisitionPoints').inputValue(), 'four-cycles');
     await page.locator('#scopeAcquisition').screenshot({ path: path.join(os.tmpdir(), 'asc-scope-10k-default.png') });
     await page.locator('.instruments-off').screenshot({ path: path.join(os.tmpdir(), 'asc-output-stop-label.png') });
     // Exercise the actual automation + register packet/write/readback path with a BLE fixture.
@@ -629,7 +662,7 @@ const server = http.createServer((request, response) => {
           assert.match(result.overall, /fail/);
         } else {
           assert.deepEqual(result.requests.map((req) => req.addr), [0x16, 0x18, 0x1a, 0x1c, 0x16, 0x18, 0x1a, 0x1c]);
-          assert.equal(result.requests[0].value, 0x030d);
+          assert.equal(result.requests[0].value, 0x040d);
           assert.equal(result.memory[0x16] & 0x00c2, original[0x16] & 0x00c2);
           if (scenario === 'readback-mismatch') assert.match(result.overall, /fail/);
           else {

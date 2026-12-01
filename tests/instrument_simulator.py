@@ -24,6 +24,7 @@ class Simulator:
         self.lock = threading.RLock()
         self.commands = []
         self.supply = {1: {'voltage': 3.3, 'current': 0.1}, 2: {'voltage': 1.8, 'current': 0.05}}
+        self.supply_measurement = {1: {'voltage': 3.28, 'current': 0.08}, 2: {'voltage': 1.79, 'current': 0.04}}
         self.scope = {channel: {'scale': 0.1, 'offset': 0.0} for channel in range(1, 5)}
         self.timebase = 0.001
         self.status = 4
@@ -140,6 +141,10 @@ class Simulator:
                     return 'invalid', False
                 status = (self.status & ~0x30) | (int(self.output[1]) << 4) | (int(self.output[2]) << 5)
                 return hex(status), False
+            match = re.fullmatch(r'MEASURE:(VOLTAGE|CURRENT)\? CH([12])', upper)
+            if match:
+                channel, key = int(match[2]), match[1].lower()
+                return f'{self.supply_measurement[channel][key]:.6f}', False
             match = re.fullmatch(r'TIMER CH([12]),OFF', upper)
             if match:
                 self.status &= ~(1 << (int(match[1]) + 5))

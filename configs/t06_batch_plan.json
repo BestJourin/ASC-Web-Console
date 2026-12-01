@@ -1,0 +1,60 @@
+{
+  "testItem": "T06_batch",
+  "status": "configured",
+  "waveform": "triangle",
+  "inputs": [
+    {"amplitudeVpp": 1, "frequencyHz": 1000},
+    {"amplitudeVpp": 1, "frequencyHz": 10000},
+    {"amplitudeVpp": 1, "frequencyHz": 100000},
+    {"amplitudeVpp": 4, "frequencyHz": 250},
+    {"amplitudeVpp": 4, "frequencyHz": 2500},
+    {"amplitudeVpp": 4, "frequencyHz": 25000}
+  ],
+  "gainCodes": [0, 1, 2, 3, 4, 5, 6, 7],
+  "pgaMode": "normal",
+  "requiredGainCodeCount": 8,
+  "vrhModes": [0],
+  "baseVrhModes": [0],
+  "externalReferenceVolts": null,
+  "includeZeroDiagnostic": false,
+  "thresholdCodes": {"first": 1, "last": 255},
+  "expectedConditionCount": 78,
+  "baseConditionCount": 48,
+  "supplyConditionCount": 6,
+  "singlePowerConditionCount": 20,
+  "allPowerConditionCount": 4,
+  "unprunedCaptureCount": 19890,
+  "supplyBinding": "current-supply-panel-selected-channel-board-input",
+  "supplyMeasurementPolicy": {
+    "version": 1,
+    "source": "SPD3303X-MEASure-VOLTage-CURRent",
+    "recordPerThreshold": true,
+    "distinguishFromSetpoints": true,
+    "output": "actual-supply-terminal-readback"
+  },
+  "campaign": {
+    "version": 1,
+    "enabled": true,
+    "supplyScanEnabled": true,
+    "powerSingleEnabled": true,
+    "powerAllEnabled": true,
+    "gainCodes": [3],
+    "vrhModes": [0],
+    "supply": null,
+    "powerStageSupplyVolts": null
+  },
+  "pruningPolicy": {
+    "version": 1,
+    "voltageFormula": "biased-differential",
+    "thresholdFormula": "input-times-gain",
+    "peakLimitVolts": 4.78,
+    "commonModeVolts": 2.7,
+    "emptyCaptureLimit": 5
+  },
+  "targetPointsPerChannel": 100000,
+  "cyclesPerCapture": 2,
+  "cooldownPolicy": {"version": 1, "everyCompletedJobs": 5, "durationSeconds": 120},
+  "powerPolicy": "phase-controlled",
+  "supplyPolicy": "voltage-scan-preserve-current",
+  "autoStart": false
+}

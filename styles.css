@@ -1936,3 +1936,432 @@ pre {
     max-height: 280px;
   }
 }
+
+/* T06 automation only: keep manual instrument controls unchanged. */
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) {
+  --automation-line: #e1e6ed;
+  --automation-soft: #f7f9fc;
+  margin-top: 18px;
+  padding: 22px;
+  border-color: #dbe2eb;
+}
+
+#t06PgaCompare .pga-comparison-ready {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: fit-content;
+  max-width: 100%;
+  margin-top: 14px;
+  padding: 11px 12px;
+  border: 1px solid var(--automation-line);
+  border-radius: 8px;
+  background: var(--automation-soft);
+  color: #3f546c;
+  font-size: 12px;
+  line-height: 1.6;
+  cursor: pointer;
+}
+
+#t06PgaCompare input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 15px;
+  margin: 2px 0 0;
+  accent-color: #2378ce;
+}
+
+#t06PgaCompare .pga-comparison-queue .scope-settings-table-wrap {
+  margin: 0 14px 12px;
+  max-height: 400px;
+}
+
+#t06PgaCompare .scope-settings-table {
+  min-width: 360px;
+}
+
+#t06PgaCompare .pga-comparison-queue .scope-settings-table {
+  min-width: 560px;
+}
+
+#t06PgaCaptureStatus {
+  overflow-wrap: anywhere;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .automation-heading {
+  gap: 16px;
+  margin-bottom: 10px;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .automation-eyebrow {
+  margin: 0 0 5px;
+  color: #54708d;
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: .08em;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .automation-badge {
+  flex: 0 1 auto;
+  padding: 7px 10px;
+  border: 1px solid #dce7f4;
+  border-radius: 7px;
+  color: #34618d;
+  background: #f0f6fd;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .automation-intro {
+  max-width: 1120px;
+  margin: 0 0 17px;
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .automation-config-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .automation-card {
+  min-width: 0;
+  margin: 0;
+  padding: 18px;
+  border: 1px solid var(--automation-line);
+  border-radius: 12px;
+  background: #fff;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) h3 {
+  margin: 0;
+  color: #283b51;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .automation-subheading {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--automation-line);
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .scope-capture-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 14px;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .scope-capture-fields > label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: #526174;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) input:not([type="checkbox"]),
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) select {
+  min-width: 0;
+  min-height: 36px;
+  max-width: 100%;
+  border: 1px solid #d7dfe9;
+  border-radius: 7px;
+  padding: 0 9px;
+  color: #233449;
+  background: #fff;
+  font-size: 12px;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) input:focus-visible,
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) select:focus-visible,
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) summary:focus-visible {
+  outline: 2px solid #8fbce9;
+  outline-offset: 2px;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) input:disabled,
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) select:disabled {
+  color: #7d8896;
+  background: #f6f8fb;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .scope-settings-note {
+  line-height: 1.65;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .scope-settings-status {
+  border-color: var(--automation-line);
+  padding: 11px 13px;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .scope-settings-status.idle,
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .scope-settings-status.running {
+  background: var(--automation-soft);
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .automation-details {
+  margin-top: 14px;
+  border: 1px solid var(--automation-line);
+  border-radius: 9px;
+  background: #fff;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .automation-details > summary {
+  padding: 12px 14px;
+  color: #516477;
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .automation-details[open] > summary {
+  border-bottom: 1px solid var(--automation-line);
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .automation-details-body {
+  padding: 3px 16px 10px;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .automation-run-area {
+  margin-top: 18px;
+  padding-top: 17px;
+  border-top: 1px solid var(--automation-line);
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) .button-row {
+  justify-content: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) button {
+  font-size: 12px;
+}
+
+:is(#t06Baseline, #t06Batch, #t06PgaCompare) [hidden] {
+  display: none !important;
+}
+
+#t06Baseline .scope-settings-table {
+  min-width: 440px;
+}
+
+#t06Baseline .scope-settings-table th {
+  padding-top: 12px;
+}
+
+#t06Baseline .scope-setting-value {
+  gap: 4px;
+}
+
+#t06Baseline .scope-setting-value input {
+  width: 65px;
+  padding: 0 6px;
+}
+
+#t06Baseline #t06ConditionsSummary + div {
+  margin-top: 5px;
+}
+
+#t06Batch .automation-flow {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0 0 18px;
+  padding: 0;
+  list-style: none;
+}
+
+#t06Batch .automation-flow li {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px 12px;
+  border: 1px solid #dfe7f1;
+  border-radius: 10px;
+  background: #f7faff;
+}
+
+#t06Batch .automation-step-number {
+  display: grid;
+  flex: 0 0 23px;
+  width: 23px;
+  height: 23px;
+  place-items: center;
+  border-radius: 6px;
+  color: #3b6b9a;
+  background: #e5effa;
+  font-size: 11px;
+  font-weight: 750;
+}
+
+#t06Batch .automation-flow strong,
+#t06Batch .automation-flow li > div > span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+#t06Batch .automation-flow strong {
+  color: #2d4864;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+#t06Batch .automation-flow li > div > span {
+  margin-top: 4px;
+  color: #728298;
+  font-size: 10px;
+  line-height: 1.6;
+}
+
+#t06Batch .automation-waveforms {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  margin: 14px 0;
+  padding: 11px 12px;
+  border-radius: 8px;
+  background: var(--automation-soft);
+  font-size: 11px;
+  line-height: 1.7;
+}
+
+#t06Batch .automation-waveforms strong {
+  margin-right: 8px;
+  color: #41546a;
+}
+
+#t06Batch .automation-waveforms span {
+  color: #6e7f92;
+}
+
+#t06Batch #t06BatchGains {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 7px;
+}
+
+#t06Batch #t06BatchGains > label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  min-height: 40px;
+  padding: 7px;
+  border: 1px solid var(--automation-line);
+  border-radius: 7px;
+  color: #42546a;
+  background: #fbfcfe;
+  cursor: pointer;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+#t06Batch #t06BatchGains > label:nth-child(n+9) {
+  background: #faf9fe;
+}
+
+#t06Batch #t06BatchGains > label:has(input:checked) {
+  border-color: #8ab7e4;
+  color: #235d97;
+  background: #edf5fe;
+}
+
+#t06Batch input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex: 0 0 15px;
+  accent-color: #2378ce;
+}
+
+#t06Batch .automation-stage-toggles {
+  grid-template-columns: 1fr;
+  gap: 9px;
+}
+
+#t06Batch .automation-stage-toggles > label,
+#t06Batch .automation-ready-fields > label:has(input[type="checkbox"]) {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 12px;
+  border: 1px solid var(--automation-line);
+  border-radius: 8px;
+  background: var(--automation-soft);
+  color: #3f546c;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+#t06Batch .automation-stage-toggles input[type="checkbox"],
+#t06Batch .automation-ready-fields input[type="checkbox"] {
+  margin-top: 2px;
+}
+
+#t06Batch .automation-ready-fields {
+  align-items: start;
+}
+
+#t06Batch .automation-queue .scope-settings-table-wrap {
+  max-height: 380px;
+  margin: 0 14px 12px;
+}
+
+#t06Batch .automation-queue thead {
+  position: sticky;
+  top: 0;
+  background: #fff;
+}
+
+@media (max-width: 1100px) {
+  :is(#t06Baseline, #t06Batch, #t06PgaCompare) .automation-config-grid {
+    grid-template-columns: 1fr;
+  }
+
+  #t06Batch #t06BatchGains {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  #t06Batch .automation-flow {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  #t06Batch #t06BatchGains {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 520px) {
+  :is(#t06Baseline, #t06Batch, #t06PgaCompare) {
+    padding: 15px;
+  }
+
+  :is(#t06Baseline, #t06Batch, #t06PgaCompare) .automation-card {
+    padding: 13px;
+  }
+
+  :is(#t06Baseline, #t06Batch, #t06PgaCompare) .automation-heading {
+    align-items: flex-start;
+  }
+
+  :is(#t06Baseline, #t06Batch, #t06PgaCompare) .scope-capture-fields,
+  #t06Batch .automation-ready-fields {
+    grid-template-columns: 1fr;
+  }
+
+  #t06Batch #t06BatchGains {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  :is(#t06Baseline, #t06Batch, #t06PgaCompare) .button-row > button {
+    min-height: 42px;
+  }
+}

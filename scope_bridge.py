@@ -7,7 +7,16 @@ import argparse
 import base64
 from pulse_analysis import analyze_capture, recorded_threshold_mv
 from latency_analysis import analyze_latency
+from t06_baseline import T06_RETRY_CHUNK_POINTS, WaveformReadError, ScopeControlError, serve_t06
+from t06_batch import serve_t06_batch
+from t06_supply_campaign import prepare_campaign_job
+from t06_cooldown import cooldown_command
+from threshold_encoding import threshold_encoding, threshold_millivolts
+from save_policy import capture_save_policy
+from run_storage import (configure_storage, create_manual_path, is_managed, iter_runs,
+                         resolve_id, request_archive, preflight_storage)
 import hashlib
+import heapq
 import hmac
 import ipaddress
 import json
@@ -29,7 +38,7 @@ from urllib.parse import ParseResult, parse_qs, urlsplit
 
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-BRIDGE_BUILD = "20261119-ch1-pga-capture"
+BRIDGE_BUILD = "20261201-e-raw-d-archive"
 DEFAULT_SCOPE_IP = "192.168.110.10"
 DEFAULT_SCOPE_PORT = 5025
 DEFAULT_GENERATOR_PORT = 5555
@@ -37,37 +46,152 @@ DEFAULT_VIDEO_PORT = 9001
 DEFAULT_BRIDGE_PORT = 8765
 DEFAULT_INTERVAL_MS = 1000
 CAPTURE_CHUNK_POINTS = 10000
-CAPTURE_CHUNK_ATTEMPTS = 3
+CAPTURE_CHUNK_ATTEMPTS = 6  # Total attempts, including the initial read (was 3).
+CAPTURE_SCREENSHOT_ATTEMPTS = 6
+SCOPE_CONFIG_VERIFY_ATTEMPTS = 6
 CAPTURE_WAVEFORM_RESPONSE_TIMEOUT_SECONDS = 8.0
 MAX_CAPTURE_POINTS = 500000000
-DEFAULT_RUNS_DIRECTORY = Path(__file__).resolve().parent / "runs"
+DEFAULT_ARCHIVE_DIRECTORY = Path(__file__).resolve().parent / "runs"
+DEFAULT_RUNS_DIRECTORY = Path("E:/runs")
+DEFAULT_STORAGE_CONFIGURATION = Path(__file__).resolve().parent / "storage-config.json"
+
+
+def storage_maintenance_block(source_root, configuration=DEFAULT_STORAGE_CONFIGURATION):
+    """Read the local maintenance latch before touching the external volume."""
+    if os.path.normcase(os.path.abspath(source_root)) != os.path.normcase(os.path.abspath(DEFAULT_RUNS_DIRECTORY)):
+        return None
+    try:
+        config = json.loads(Path(configuration).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    maintenance = config.get("maintenance") if isinstance(config, dict) else None
+    if isinstance(maintenance, dict) and maintenance.get("blocked") is True:
+        return {"blocked": True, "reason": str(maintenance.get("reason") or "External storage is blocked for maintenance")[:2000],
+                "since": maintenance.get("since")}
+    return None
+
+
+def validate_startup_storage(source_root, archive_root, configuration=DEFAULT_STORAGE_CONFIGURATION):
+    """Validate default external storage without initializing or rebinding a drive."""
+    source_root, archive_root = Path(os.path.abspath(source_root)), Path(os.path.abspath(archive_root))
+    if os.path.normcase(str(source_root)) != os.path.normcase(os.path.abspath(DEFAULT_RUNS_DIRECTORY)):
+        if is_managed(source_root):
+            preflight_storage(source_root)
+        return
+    try:
+        expected = json.loads(Path(configuration).read_text(encoding="utf-8-sig"))
+        maintenance = expected.get("maintenance") if isinstance(expected, dict) else None
+        if isinstance(maintenance, dict) and maintenance.get("blocked") is True:
+            raise OSError("External storage is blocked for maintenance: " + str(maintenance.get("reason") or "Storage requires inspection"))
+        if (not isinstance(expected, dict) or expected.get("layoutVersion") != 1
+                or Path(expected["sourceRoot"]).resolve() != source_root
+                or Path(expected["archiveRoot"]).resolve() != archive_root
+                or not isinstance(expected.get("volumeSerialNumber"), str)
+                or not re.fullmatch(r"[0-9A-Fa-f]{8}", expected["volumeSerialNumber"])):
+            raise ValueError("Project storage configuration is missing a valid source drive identity")
+        if not source_root.is_dir() or not is_managed(source_root):
+            raise OSError("Configured external source drive or its storage configuration is missing")
+        actual = json.loads((source_root / ".storage-config.json").read_text(encoding="utf-8-sig"))
+        if (actual.get("volumeSerialNumber") != expected["volumeSerialNumber"]
+                or Path(actual["archiveRoot"]).resolve() != archive_root):
+            raise OSError("External source drive differs from the project's recorded storage configuration")
+        preflight_storage(source_root)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise SystemExit(f"Source storage validation failed: {error}. Reconnect the configured data drive; do not initialize a replacement drive.") from error
+
+
+def initialize_storage_for_service(source_root, archive_root):
+    """Keep control/health available while capture preflight remains fail closed."""
+    try:
+        validate_startup_storage(source_root, archive_root)
+    except (SystemExit, OSError, ValueError) as error:
+        logging.warning("Bridge service will remain available with saving blocked: %s", error)
+        return False
+    return True
+
+
+def storage_health(source_root, archive_root=DEFAULT_ARCHIVE_DIRECTORY, configuration=DEFAULT_STORAGE_CONFIGURATION):
+    """Return compact source availability and recent local archive states."""
+    source_root = Path(source_root)
+    result = {"sourceRoot": str(source_root), "archiveRoot": str(archive_root),
+              "archiveTrigger": "after-complete",
+              "groupedStorage": False, "sourceAvailable": False,
+              "archiveAvailable": False, "archiveStatuses": []}
+    maintenance = storage_maintenance_block(source_root, configuration)
+    if maintenance:
+        result.update(storageStatus="blocked", maintenance=maintenance, sourceError=maintenance["reason"])
+        return result
+    try:
+        result["groupedStorage"] = is_managed(source_root)
+        if result["groupedStorage"]:
+            config = json.loads((source_root / ".storage-config.json").read_text(encoding="utf-8-sig"))
+            archive_root = Path(config["archiveRoot"])
+            result["archiveRoot"] = str(archive_root)
+            preflight_storage(source_root)
+        elif not source_root.is_dir():
+            raise OSError("Source storage directory is unavailable")
+        result["sourceAvailable"] = True
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        result["sourceError"] = str(error)
+    try:
+        candidates = []
+        if Path(archive_root).is_dir():
+            result["archiveAvailable"] = True
+            with os.scandir(archive_root) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        path = Path(entry.path) / ".archive-status.json"
+                        if path.is_file() and not path.is_symlink():
+                            candidates.append((path.stat().st_mtime_ns, str(path)))
+        else:
+            result["archiveError"] = "Local archive directory is unavailable"
+        for _, filename in heapq.nlargest(10, candidates):
+            path = Path(filename)
+            try:
+                if path.stat().st_size > 65536:
+                    raise ValueError("Archive status exceeds supported size")
+                status = json.loads(path.read_text(encoding="utf-8-sig"))
+                if not isinstance(status, dict):
+                    raise ValueError("Invalid archive status")
+                fields = ("state", "updatedAt", "verified", "retryPending", "filesProcessed",
+                          "bytesProcessed", "sourceBytes", "archiveBytes", "error")
+                result["archiveStatuses"].append({"campaign": path.parent.name,
+                    **{key: status[key] for key in fields if key in status}})
+            except (OSError, ValueError) as error:
+                result["archiveStatuses"].append({"campaign": path.parent.name, "state": "error", "error": str(error)})
+    except OSError as error:
+        result["archiveError"] = str(error)
+    archive_failures = any(item.get("state") == "error" for item in result["archiveStatuses"])
+    result["storageStatus"] = ("ok" if result["sourceAvailable"] and result["archiveAvailable"]
+                               and not result.get("archiveError") and not archive_failures else "degraded")
+    return result
 
 
 def latest_assessable_run(root: Path) -> str:
     """Choose the newest complete run with a numeric mV target and required CSVs."""
     candidates = []
     if root.is_dir():
-        for directory in root.iterdir():
+        for base_name, directory in iter_runs(root, kind="manual"):
             if (not directory.is_dir() or directory.is_symlink()
-                    or recorded_threshold_mv(directory.name) is None):
+                    or recorded_threshold_mv(base_name) is None):
                 continue
-            metadata_path = directory / f"{directory.name}.json"
+            metadata_path = directory / f"{base_name}.json"
             if (directory / "INCOMPLETE.txt").exists() or not metadata_path.is_file():
                 continue
-            if any(not (directory / f"{directory.name}_CH{ch}.csv").is_file()
+            if any(not (directory / f"{base_name}_CH{ch}.csv").is_file()
                    for ch in (1, 2, 3, 4)):
                 continue
             try:
                 metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
                 if not isinstance(metadata, dict) or metadata.get("complete") is not True:
                     continue
-                if recorded_threshold_mv(directory.name) != recorded_threshold_mv(
+                if recorded_threshold_mv(base_name) != recorded_threshold_mv(
                         f"{metadata.get('threshold')}_{metadata.get('trial')}"):
                     continue
                 saved_at = metadata.get("savedAt")
                 if isinstance(saved_at, bool) or not isinstance(saved_at, (int, float)) or not math.isfinite(saved_at):
                     saved_at = metadata_path.stat().st_mtime
-                candidates.append((saved_at, directory.name))
+                candidates.append((saved_at, base_name))
             except (OSError, ValueError, TypeError):
                 continue
     if not candidates:
@@ -75,9 +199,14 @@ def latest_assessable_run(root: Path) -> str:
     return max(candidates)[1]
 
 
-def recv_exact(stream: object, length: int) -> bytes:
+def recv_exact(stream: object, length: int, *, deadline: float | None = None) -> bytes:
     data = bytearray()
     while len(data) < length:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("SCPI screenshot deadline elapsed")
+            stream.settimeout(remaining)
         chunk = stream.recv(length - len(data))
         if not chunk:
             raise ConnectionError("SCPI connection closed before the response completed")
@@ -95,31 +224,31 @@ def read_exact(stream: object, length: int) -> bytes:
     return bytes(data)
 
 
-def read_tmc_block(stream: object, max_bytes: int = 32 * 1024 * 1024) -> bytes:
+def read_tmc_block(stream: object, max_bytes: int = 32 * 1024 * 1024, *, deadline: float | None = None) -> bytes:
     header = bytearray()
     while True:
-        byte = recv_exact(stream, 1)
+        byte = recv_exact(stream, 1, deadline=deadline)
         header.extend(byte)
         if byte == b"#":
             break
         if len(header) > 256:
             raise ValueError("SCPI binary response did not start with a TMC block")
 
-    count_digit = recv_exact(stream, 1)
+    count_digit = recv_exact(stream, 1, deadline=deadline)
     if not count_digit.isdigit():
         raise ValueError("Invalid TMC length digit")
     count_digits = int(count_digit)
     if count_digits < 1 or count_digits > 9:
         raise ValueError("Invalid TMC length width")
 
-    length_text = recv_exact(stream, count_digits)
+    length_text = recv_exact(stream, count_digits, deadline=deadline)
     if not length_text.isdigit():
         raise ValueError("Invalid TMC payload length")
     payload_length = int(length_text)
     if payload_length < 1 or payload_length > max_bytes:
         raise ValueError(f"Invalid TMC payload size: {payload_length}")
 
-    return recv_exact(stream, payload_length)
+    return recv_exact(stream, payload_length, deadline=deadline)
 
 
 class RigolScope:
@@ -135,18 +264,25 @@ class RigolScope:
         connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
         connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
-    def capture_image(self) -> bytes:
-        with socket.create_connection((self.ip, self.port), timeout=self.timeout_s) as connection:
+    def capture_image(self, *, timeout_s: float | None = None) -> bytes:
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        with socket.create_connection((self.ip, self.port), timeout=self.timeout_s if timeout_s is None else timeout_s) as connection:
             self.prepare_transfer(connection)
-            connection.settimeout(self.timeout_s)
+            remaining = self.timeout_s if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("SCPI screenshot deadline elapsed")
+            connection.settimeout(remaining)
             connection.sendall(b":DISPlay:DATA? JPG\n")
-            image = read_tmc_block(connection)
+            image = read_tmc_block(connection, deadline=deadline)
         if not image.startswith(b"\xff\xd8\xff"):
             raise ValueError("The oscilloscope response is not a JPEG screenshot")
         return image
 
-    def capture_stopped(self, emit=None, generator_reader=None, require_latency_inputs=False) -> dict:
-        """Stream every stored analog sample without restarting acquisition."""
+    def capture_stopped(self, emit=None, generator_reader=None, require_latency_inputs=False, *,
+                        point_window=None, include_screenshot=True, require_already_stopped=False,
+                        screenshot_attempts=CAPTURE_SCREENSHOT_ATTEMPTS, screenshot_timeout_s=None,
+                        adaptive_chunks=False, initial_chunk_points=None, retry_progress=None) -> dict:
+        """Stream stored analog samples without restarting acquisition."""
         # Deep records can take minutes or hours. Bound each I/O and the overall
         # operation, while keeping memory proportional to one transfer chunk.
         deadline = time.monotonic() + 24 * 60 * 60
@@ -154,50 +290,80 @@ class RigolScope:
         warnings = []
         last_command = 'connecting to oscilloscope'
         transport_failed = False
+        response_stage = ""
         with ExitStack() as resources:
-            connection = resources.enter_context(socket.create_connection((self.ip, self.port), timeout=self.timeout_s))
-            self.prepare_transfer(connection)
+            try:
+                connection = resources.enter_context(socket.create_connection((self.ip, self.port), timeout=self.timeout_s))
+                self.prepare_transfer(connection)
+                capture_reader = connection.makefile("rb")
+            except (OSError, EOFError) as error:
+                error_type = WaveformReadError if adaptive_chunks else ConnectionError
+                raise error_type(f"SCPI capture connection failed: {str(error) or error.__class__.__name__}") from error
             def timeout() -> None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("Scope capture timed out; the scope may remain stopped")
                 connection.settimeout(min(30.0, remaining))
 
-            with connection.makefile("rb") as reader:
+            with capture_reader as reader:
                 def send(command: str) -> None:
-                    nonlocal last_command
+                    nonlocal last_command, transport_failed
                     last_command = command
-                    timeout()
-                    connection.sendall(f"{command}\n".encode("ascii"))
+                    try:
+                        timeout()
+                        connection.sendall(f"{command}\n".encode("ascii"))
+                    except (OSError, EOFError) as error:
+                        transport_failed = True
+                        error_type = WaveformReadError if adaptive_chunks else ConnectionError
+                        raise error_type(f"SCPI send failed at {command}: {str(error) or error.__class__.__name__}") from error
 
                 def response(max_bytes: int = 4 * 1024 * 1024, io_timeout_s: float = 30.0) -> bytes:
+                    nonlocal response_stage
+                    response_deadline = min(deadline, time.monotonic() + io_timeout_s)
+
+                    def await_bytes():
+                        limit = response_deadline if adaptive_chunks else deadline
+                        remaining = limit - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("response deadline elapsed")
+                        connection.settimeout(min(io_timeout_s, remaining))
+
                     for _ in range(4):
-                        timeout()
-                        connection.settimeout(min(io_timeout_s, max(0.001, deadline - time.monotonic())))
+                        response_stage = "response header"
+                        await_bytes()
                         first = read_exact(reader, 1)
                         if first in (b"\r", b"\n"):
                             continue
                         if first == b"#":
+                            response_stage = "TMC length"
+                            await_bytes()
                             width = read_exact(reader, 1)
                             if width not in b"123456789":
                                 raise ValueError("Invalid capture TMC header")
+                            await_bytes()
                             length_text = read_exact(reader, int(width))
                             if not length_text.isdigit() or not 1 <= int(length_text) <= max_bytes:
                                 raise ValueError("Invalid capture payload length")
+                            payload_length = int(length_text)
                             payload = bytearray()
-                            while len(payload) < int(length_text):
-                                timeout()
-                                connection.settimeout(min(io_timeout_s, max(0.001, deadline - time.monotonic())))
-                                part = reader.read1(min(65536, int(length_text) - len(payload)))
+                            while len(payload) < payload_length:
+                                response_stage = f"TMC payload ({len(payload)}/{payload_length} bytes)"
+                                await_bytes()
+                                part = reader.read1(min(65536, payload_length - len(payload)))
                                 if not part:
                                     raise ConnectionError("Incomplete capture block")
                                 payload.extend(part)
+                            response_stage = f"TMC terminator after {payload_length} bytes"
+                            await_bytes()
                             ending = read_exact(reader, 1)
                             if ending == b"\r":
+                                await_bytes()
                                 ending = read_exact(reader, 1)
                             if ending != b"\n":
                                 raise ValueError("Invalid capture response terminator")
                             return bytes(payload)
+                        response_stage = "ASCII response body"
+                        await_bytes()
                         line = first + reader.readline(max_bytes)
                         if len(line) > max_bytes or not line.endswith(b"\n"):
                             raise ValueError("Capture response is too large or incomplete")
@@ -211,7 +377,8 @@ class RigolScope:
                         return response(65536).decode("ascii").strip()
                     except (OSError, EOFError) as error:
                         transport_failed = True
-                        raise ConnectionError(f"SCPI response failed at {command}: {str(error) or error.__class__.__name__}") from error
+                        error_type = WaveformReadError if adaptive_chunks else ConnectionError
+                        raise error_type(f"SCPI response failed at {command}: {str(error) or error.__class__.__name__}") from error
 
                 identity = query("*IDN?")
                 identity_parts = identity.upper().split(",")
@@ -222,6 +389,8 @@ class RigolScope:
                     raise ValueError(f"Invalid scope trigger status: {initial_status}")
                 was_stopped = initial_status == "STOP"
                 if not was_stopped:
+                    if require_already_stopped:
+                        raise RuntimeError("Scope resumed after pause; cannot verify the captured record")
                     send(":STOP")
                     if query("*OPC?") != "1":
                         raise RuntimeError("Scope did not confirm stop completion")
@@ -267,18 +436,20 @@ class RigolScope:
                 # its binary response on a separate short-lived connection so a
                 # timed-out screenshot cannot poison the waveform reader.
                 screenshot = None
-                for attempt in range(3):
+                for attempt in range(screenshot_attempts if include_screenshot else 0):
                     try:
-                        screenshot = self.capture_image()
+                        screenshot = self.capture_image(timeout_s=screenshot_timeout_s)
                         break
                     except (OSError, ValueError, EOFError) as error:
-                        if attempt == 2:
-                            warning = (f"Screenshot missing: SCPI :DISPlay:DATA? JPG failed after 3 fresh connections: "
+                        if attempt + 1 == screenshot_attempts:
+                            attempts = "one attempt" if screenshot_attempts == 1 else f"{screenshot_attempts} fresh connections"
+                            warning = (f"Screenshot missing: SCPI :DISPlay:DATA? JPG failed after {attempts}: "
                                        f"{str(error) or error.__class__.__name__}")
                             warnings.append(warning)
                             logging.warning("%s; continuing full-memory CSV export", warning)
                             break
-                        logging.warning('Scope screenshot attempt %d/3 failed: %s; retrying on a fresh connection', attempt + 1, error)
+                        logging.warning('Scope screenshot attempt %d/%d failed: %s; retrying on a fresh connection',
+                                        attempt + 1, screenshot_attempts, error)
                         time.sleep(0.1)
                 previous = {}
                 for field in ("SOURce", "MODE", "FORMat", "STARt", "STOP", "POINts"):
@@ -290,7 +461,7 @@ class RigolScope:
                     "timebaseSeconds": timebase, "mode": "raw", "memoryDepth": memory_depth,
                     "sampleRate": sample_rate, "acquisitionType": acquisition_type,
                     "enabledChannels": enabled, "channels": channels, "warnings": warnings,
-                    "dataFormat": "SCPI RAW ASCII voltages", "chunkPoints": CAPTURE_CHUNK_POINTS,
+                    "dataFormat": "SCPI RAW ASCII voltages", "chunkPoints": initial_chunk_points or CAPTURE_CHUNK_POINTS,
                 }
                 if generator_snapshot is not None:
                     capture["generator"] = generator_snapshot
@@ -304,11 +475,13 @@ class RigolScope:
                     send(":WAVeform:FORMat ASCii")
                     if query(":WAVeform:MODE?").upper() != "RAW" or query(":WAVeform:FORMat?").upper() not in ("ASC", "ASCII"):
                         raise ValueError("Scope did not accept RAW ASCII memory export")
-                    capture["screenshotStatus"] = "saved" if screenshot is not None else "missing"
+                    capture["screenshotStatus"] = ("saved" if screenshot is not None else
+                                                   "missing" if include_screenshot else "skipped")
                     start_capture = {**capture}
                     if screenshot is not None:
                         start_capture["screenshotJpeg"] = base64.b64encode(screenshot).decode("ascii")
                     emit({"state": "capture-start", "capture": start_capture})
+                    chunk_points = capture["chunkPoints"]
                     for channel in enabled:
                         send(f":WAVeform:SOURce CHANnel{channel}")
                         send(":WAVeform:STARt 1")
@@ -328,17 +501,74 @@ class RigolScope:
                             "scaleVolts": self.setting_number(float(query(f":CHANnel{channel}:SCALe?")), "Scale", positive=True),
                             "offsetVolts": self.setting_number(float(query(f":CHANnel{channel}:OFFSet?")), "Offset"),
                         }
+                        first_point, last_point = point_window(info) if point_window else (1, memory_depth)
+                        if not 1 <= first_point <= last_point <= memory_depth:
+                            raise ValueError(f"Invalid CH{channel} waveform export window")
                         emit({"state": "capture-channel", "channel": info})
-                        for start in range(1, memory_depth + 1, CAPTURE_CHUNK_POINTS):
-                            stop = min(start + CAPTURE_CHUNK_POINTS - 1, memory_depth)
-                            expected_points = stop - start + 1
+                        start = first_point
+                        while start <= last_point:
                             for attempt in range(CAPTURE_CHUNK_ATTEMPTS):
+                                if attempt and retry_progress is not None:
+                                    retry_progress(channel=channel, attempt=attempt + 1, maxAttempts=CAPTURE_CHUNK_ATTEMPTS)
+                                if transport_failed:
+                                    if adaptive_chunks:
+                                        time.sleep(0.1 * attempt)
+                                    try:
+                                        # A failed reconnect uses one attempt and closes its
+                                        # socket before another verification is attempted.
+                                        with ExitStack() as reconnect_resources:
+                                            connection = reconnect_resources.enter_context(socket.create_connection(
+                                                (self.ip, self.port), timeout=self.timeout_s))
+                                            self.prepare_transfer(connection)
+                                            reader = reconnect_resources.enter_context(connection.makefile("rb"))
+                                            if (query("*IDN?") != identity or query(":TRIGger:STATus?").upper() != "STOP"
+                                                    or float(query(":ACQuire:MDEPth?")) != memory_depth
+                                                    or float(query(":ACQuire:SRATe?")) != sample_rate
+                                                    or query(":ACQuire:TYPE?") != acquisition_type
+                                                    or float(query(":TIMebase:MAIN:SCALe?")) != timebase):
+                                                raise RuntimeError("Stopped acquisition changed while reconnecting; export aborted")
+                                            send(f":WAVeform:SOURce CHANnel{channel}")
+                                            send(":WAVeform:MODE NORM")
+                                            send(":WAVeform:MODE RAW")
+                                            send(":WAVeform:FORMat ASCii")
+                                            send(":WAVeform:STARt 1")
+                                            send(f":WAVeform:POINts {memory_depth}")
+                                            send(f":WAVeform:STOP {memory_depth}")
+                                            if (query("*OPC?") != "1"
+                                                    or query(":WAVeform:MODE?").upper() != "RAW"
+                                                    or query(":WAVeform:FORMat?").upper() not in ("ASC", "ASCII")
+                                                    or [float(v) for v in query(":WAVeform:PREamble?").split(",")] != preamble
+                                                    or float(query(f":CHANnel{channel}:SCALe?")) != info["scaleVolts"]
+                                                    or float(query(f":CHANnel{channel}:OFFSet?")) != info["offsetVolts"]):
+                                                raise RuntimeError("Waveform metadata changed while reconnecting; export aborted")
+                                            resources.enter_context(reconnect_resources.pop_all())
+                                    except (OSError, EOFError) as error:
+                                        reconnect_detail = str(error) or error.__class__.__name__
+                                        if attempt + 1 == CAPTURE_CHUNK_ATTEMPTS:
+                                            raise WaveformReadError(f"SCPI waveform reconnect failed at CH{channel} "
+                                                                    f"points {start}-{stop} after {CAPTURE_CHUNK_ATTEMPTS} attempts: "
+                                                                    f"{reconnect_detail} (original transfer failure: {detail})") from error
+                                        logging.warning("CH%d waveform reconnect attempt %d/%d failed: %s", channel,
+                                                        attempt + 1, CAPTURE_CHUNK_ATTEMPTS, reconnect_detail)
+                                        continue
+                                    transport_failed = False
+                                    if adaptive_chunks:
+                                        chunk_points = min(chunk_points, T06_RETRY_CHUNK_POINTS)
+                                    capture.setdefault("transportReconnects", []).append(
+                                        {"channel": channel, "start": start, "stop": stop,
+                                         "attempt": attempt + 1, "detail": detail, "retryChunkPoints": chunk_points})
+                                    warning = (f"CH{channel} waveform read stalled at {start}-{stop} ({detail}); "
+                                               f"reconnected and verified stopped memory before retry {attempt + 1}")
+                                    warnings.append(warning)
+                                    logging.warning("%s, retrying up to %d points", warning, chunk_points)
+                                stop = min(start + chunk_points - 1, last_point)
+                                expected_points = stop - start + 1
                                 if query(":TRIGger:STATus?").upper() != "STOP":
                                     raise RuntimeError("Scope resumed during export; data consistency cannot be confirmed")
                                 # Firmware can report a newly set range before its data
                                 # buffer is ready. Synchronize and verify the point count
                                 # too; never emit a short block or fill missing samples.
-                                if start == 1:
+                                if start == first_point:
                                     send(":WAVeform:STARt 1")
                                 send(f":WAVeform:STOP {stop}")
                                 send(f":WAVeform:STARt {start}")
@@ -352,54 +582,36 @@ class RigolScope:
                                 if ready_points != expected_points:
                                     detail = f"CH{channel} memory chunk {start}-{stop}: expected {expected_points} points, range readback {ready_points}"
                                 else:
-                                    send(":WAVeform:DATA?")
                                     try:
+                                        response_stage = "DATA? send"
+                                        send(":WAVeform:DATA?")
                                         samples_text = response(2 * 1024 * 1024, CAPTURE_WAVEFORM_RESPONSE_TIMEOUT_SECONDS).decode("ascii").strip().rstrip(",")
-                                    except (OSError, EOFError) as error:
+                                    except (OSError, EOFError, ValueError) as error:
+                                        transport_failed = True
+                                        if isinstance(error, ValueError) and not adaptive_chunks:
+                                            raise
                                         # Discard the poisoned socket and resume only the
                                         # uncommitted range, after checking the stopped
                                         # record's identity and acquisition metadata.
-                                        transport_failed = True
+                                        detail = f"{response_stage}: {str(error) or error.__class__.__name__}"
                                         if attempt + 1 == CAPTURE_CHUNK_ATTEMPTS:
-                                            raise ConnectionError(f"SCPI waveform read failed at CH{channel} points {start}-{stop} after {CAPTURE_CHUNK_ATTEMPTS} attempts: {str(error) or error.__class__.__name__}") from error
+                                            raise WaveformReadError(f"SCPI waveform read failed at CH{channel} points {start}-{stop} after {CAPTURE_CHUNK_ATTEMPTS} attempts: {detail}") from error
                                         try:
                                             reader.close()
                                         finally:
                                             connection.close()
-                                        connection = resources.enter_context(socket.create_connection((self.ip, self.port), timeout=self.timeout_s))
-                                        self.prepare_transfer(connection)
-                                        reader = resources.enter_context(connection.makefile("rb"))
-                                        transport_failed = False
-                                        if (query("*IDN?") != identity or query(":TRIGger:STATus?").upper() != "STOP"
-                                                or float(query(":ACQuire:MDEPth?")) != memory_depth
-                                                or float(query(":ACQuire:SRATe?")) != sample_rate
-                                                or query(":ACQuire:TYPE?") != acquisition_type
-                                                or float(query(":TIMebase:MAIN:SCALe?")) != timebase):
-                                            raise RuntimeError("Stopped acquisition changed while reconnecting; export aborted")
-                                        send(f":WAVeform:SOURce CHANnel{channel}")
-                                        send(":WAVeform:MODE NORM")
-                                        send(":WAVeform:MODE RAW")
-                                        send(":WAVeform:FORMat ASCii")
-                                        send(":WAVeform:STARt 1")
-                                        send(f":WAVeform:POINts {memory_depth}")
-                                        send(f":WAVeform:STOP {memory_depth}")
-                                        if (query("*OPC?") != "1"
-                                                or query(":WAVeform:MODE?").upper() != "RAW"
-                                                or query(":WAVeform:FORMat?").upper() not in ("ASC", "ASCII")
-                                                or [float(v) for v in query(":WAVeform:PREamble?").split(",")] != preamble
-                                                or float(query(f":CHANnel{channel}:SCALe?")) != info["scaleVolts"]
-                                                or float(query(f":CHANnel{channel}:OFFSet?")) != info["offsetVolts"]):
-                                            raise RuntimeError("Waveform metadata changed while reconnecting; export aborted")
-                                        capture.setdefault("transportReconnects", []).append({"channel": channel, "start": start, "stop": stop, "attempt": attempt + 2})
-                                        warnings.append(f"CH{channel} waveform read stalled; reconnected and verified stopped memory before retry {attempt + 2}")
-                                        logging.warning('Reconnected SCPI after waveform read failure at CH%d %d-%d; retrying the uncommitted range', channel, start, stop)
                                         continue
                                     samples = [value.strip() for value in samples_text.split(",")]
-                                    if len(samples) == expected_points and all(math.isfinite(float(value)) for value in samples):
+                                    try:
+                                        valid_samples = len(samples) == expected_points and all(math.isfinite(float(value)) for value in samples)
+                                    except ValueError:
+                                        valid_samples = False
+                                    if valid_samples:
                                         break
                                     detail = f"CH{channel} memory chunk {start}-{stop} is incomplete or invalid: expected {expected_points} points, received {len(samples)}"
                                 if attempt + 1 == CAPTURE_CHUNK_ATTEMPTS:
-                                    raise ValueError(f"{detail}; failed after {CAPTURE_CHUNK_ATTEMPTS} attempts")
+                                    error_type = WaveformReadError if adaptive_chunks else ValueError
+                                    raise error_type(f"{detail}; failed after {CAPTURE_CHUNK_ATTEMPTS} attempts")
                                 # Only a completely framed response may be retried. The
                                 # same stopped range is read again, before any disk write.
                                 time.sleep(0.05 * (attempt + 1))
@@ -407,13 +619,18 @@ class RigolScope:
                                         or query(":WAVeform:MODE?").upper() != "RAW"
                                         or query(":WAVeform:FORMat?").upper() not in ("ASC", "ASCII")):
                                     raise RuntimeError("Waveform source/mode changed during export; data consistency cannot be confirmed")
-                                logging.warning('%s; retrying the same stopped range (%d/%d)', detail, attempt + 2, CAPTURE_CHUNK_ATTEMPTS)
+                                if adaptive_chunks and expected_points > T06_RETRY_CHUNK_POINTS:
+                                    chunk_points = T06_RETRY_CHUNK_POINTS
+                                    warnings.append(f"{detail}; retrying in blocks of up to {chunk_points} points")
+                                logging.warning("%s, retrying from point %d up to %d points (%d/%d)",
+                                                detail, start, chunk_points, attempt + 2, CAPTURE_CHUNK_ATTEMPTS)
                             # Retain the instrument's ASCII voltage text without re-rounding.
                             csv = "".join(
                                 f"{((index - preamble[6]) * preamble[4] + preamble[5]):.17g},{voltage}\r\n"
                                 for index, voltage in enumerate(samples, start - 1)
                             )
                             emit({"state": "capture-chunk", "channel": channel, "start": start, "points": len(samples), "csv": csv})
+                            start = stop + 1
                         channels.append(info)
                 finally:
                     valid = {
@@ -460,7 +677,15 @@ class RigolScope:
             raise ValueError(f"{name} must be finite{' and greater than zero' if positive else ''}")
         return number
 
-    def acquisition(self, command: dict) -> dict:
+    def acquisition(self, command: dict, *, depth_candidates=(), auto_run=False) -> dict:
+        context = {"stage": "TCP connect"}
+        try:
+            return self._acquisition_once(command, depth_candidates=depth_candidates, auto_run=auto_run, context=context)
+        except (OSError, EOFError) as error:
+            raise ScopeControlError(f"SCPI acquisition {command.get('type')} failed at {context['stage']}: "
+                                    f"{str(error) or type(error).__name__}") from error
+
+    def _acquisition_once(self, command: dict, *, depth_candidates=(), auto_run=False, context):
         """Mirror the front-panel keys and report a fresh trigger-status sample."""
         action = command.get("type")
         if action not in ("acquisition-read", "run-stop", "single", "stop"):
@@ -480,6 +705,7 @@ class RigolScope:
         with socket.create_connection((self.ip, self.port), timeout=self.timeout_s) as connection:
             with connection.makefile("rb") as reader:
                 def send(text):
+                    context["stage"] = f"send {text}"
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("Scope acquisition control timed out; read status before retrying")
@@ -488,6 +714,7 @@ class RigolScope:
 
                 def query(text):
                     send(text)
+                    context["stage"] = f"response to {text}"
                     for _ in range(4):
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
@@ -548,6 +775,28 @@ class RigolScope:
                     if not math.isfinite(actual_depth) or actual_depth != depth:
                         raise RuntimeError(f"Scope memory-depth readback mismatch: requested {depth}, received {actual_depth}; acquisition was not started")
                     applied_depth = depth
+                for candidate in depth_candidates:
+                    send(f":ACQuire:MDEPth {candidate}")
+                    if query("*OPC?") != "1":
+                        raise RuntimeError("Scope memory-depth operation did not complete; acquisition was not started")
+                    readback = query(":ACQuire:MDEPth?")
+                    if readback.upper() != "AUTO" and float(readback) == candidate:
+                        applied_depth = candidate
+                        break
+                if depth_candidates and applied_depth is None:
+                    raise RuntimeError(f"Scope rejected all T06 memory depths; last readback was {readback}")
+                if auto_run:
+                    send(":TRIGger:SWEep AUTO")
+                    if query(":TRIGger:SWEep?").upper() != "AUTO":
+                        raise RuntimeError("Scope did not accept Auto sweep")
+                    send(":RUN")
+                    for _ in range(20):
+                        running_status = status()
+                        if running_status != "STOP":
+                            break
+                        time.sleep(0.05)
+                    else:
+                        raise RuntimeError("Scope did not confirm running in Auto sweep")
                 if sent:
                     send(sent)
                     # *OPC? may wait for a Single trigger: only poll status here.
@@ -564,7 +813,7 @@ class RigolScope:
                     if action == "single" and query(":TRIGger:SWEep?").upper() not in ("SING", "SINGLE"):
                         raise RuntimeError("Scope did not accept Single trigger mode")
                 else:
-                    after = before
+                    after = running_status if auto_run else before
                 actual_rate = float(query(":ACQuire:SRATe?"))
                 if required_rate is not None and sent in (":RUN", ":SINGle"):
                     # A stopped MHO5054 can report the previous capture's rate
@@ -587,11 +836,17 @@ class RigolScope:
                                         "sampleRate": actual_rate,
                                         "sampledAt": time.time()}, "mismatches": []}
 
-    def configure(self, command: dict) -> dict:
+    def configure(self, command: dict, *, include_enabled_channels=False, t06=False, verify_only=False) -> dict:
         """Read or explicitly change display settings, independently of video."""
         action = command.get("type")
+        verify_on_reconnect = t06 or action in ("ch1-probe", "channel-probe")
         writes = []
         expected = {}
+        t06_channels = ()
+        trigger = None
+        vernier = command.get("vernierTimebase", False)
+        if vernier and (vernier is not True or not t06 or action not in ("timebase", "t06-setup")):
+            raise ValueError("Fine timebase is supported only for T06 acquisition setup")
         channel = command.get("channel")
         if channel is not None:
             channel = self.channel_number(channel)
@@ -608,8 +863,37 @@ class RigolScope:
             scale = self.setting_number(command.get("timebaseSeconds"), "Timebase", positive=True)
             writes = [f":TIMebase:MAIN:SCALe {scale:.12g}"]
             expected = {"timebaseSeconds": scale}
+        elif action in ("ch1-probe", "channel-probe"):
+            probe_channel = 1 if action == "ch1-probe" else self.channel_number(channel)
+            ratio = command.get("probeRatio")
+            if type(ratio) is not int or ratio not in (1, 10):
+                raise ValueError(f"CH{probe_channel} probe ratio must be ×1 or ×10")
+            writes = [f":CHANnel{probe_channel}:PROBe {ratio}"]
+        elif t06 and action == "t06-setup":
+            include_enabled_channels = True
+            t06_channels = command["channels"]
+            for entry in t06_channels:
+                number = self.channel_number(entry["channel"])
+                scale = self.setting_number(entry["scaleVolts"], f"CH{number} scale", positive=True)
+                offset = self.setting_number(entry["offsetVolts"], f"CH{number} offset")
+                writes.extend((f":CHANnel{number}:DISPlay ON", f":CHANnel{number}:PROBe 10",
+                               f":CHANnel{number}:SCALe {scale:.12g}",
+                               f":CHANnel{number}:OFFSet {offset:.12g}"))
+            scale = self.setting_number(command["timebaseSeconds"], "Timebase", positive=True)
+            writes.append(f":TIMebase:MAIN:SCALe {scale:.12g}")
+            expected = {"timebaseSeconds": scale}
+            trigger = command["trigger"]
+            source = self.channel_number(trigger["sourceChannel"])
+            slope = {"rising": "POSitive", "falling": "NEGative"}[trigger["slope"]]
+            level = self.setting_number(trigger["levelVolts"], "Trigger level")
+            writes.extend((":TRIGger:MODE EDGE", f":TRIGger:EDGe:SOURce CHANnel{source}",
+                           f":TRIGger:EDGe:SLOPe {slope}", ":TRIGger:COUPling DC",
+                           f":TRIGger:EDGe:LEVel {level:.12g}"))
         elif action != "read":
             raise ValueError(f"Unsupported scope action: {action}")
+
+        if vernier:
+            writes.insert(0, ":TIMebase:VERNier ON")
 
         deadline = time.monotonic() + 12
         with socket.create_connection((self.ip, self.port), timeout=self.timeout_s) as connection:
@@ -636,17 +920,52 @@ class RigolScope:
                             return value
                     raise ValueError("MHO5054 returned an empty SCPI response")
 
-                for text in writes:
-                    check_timeout()
-                    connection.sendall(f"{text}\n".encode("ascii"))
-                if writes and query("*OPC?") != "1":
+                if include_enabled_channels or verify_on_reconnect:
+                    identity = query("*IDN?")
+                    parts = identity.upper().split(",")
+                    if len(parts) < 2 or "RIGOL" not in parts[0] or parts[1].replace(" ", "") != "MHO5054":
+                        raise ValueError(f"Expected RIGOL MHO5054, received: {identity}")
+                if not verify_only:
+                    for text in writes:
+                        check_timeout()
+                        connection.sendall(f"{text}\n".encode("ascii"))
+                if writes and not verify_on_reconnect and query("*OPC?") != "1":
                     raise RuntimeError("MHO5054 did not report operation complete")
+                if writes and verify_on_reconnect and not verify_only:
+                    # Instrument writes can stall replies on that connection. Verify
+                    # on a fresh connection without replaying instrument writes.
+                    connection.shutdown(socket.SHUT_WR)
+                    time.sleep(0.15)
+                    for attempt in range(SCOPE_CONFIG_VERIFY_ATTEMPTS):
+                        try:
+                            return self.configure(command, t06=t06, verify_only=True)
+                        except (OSError, EOFError):
+                            if attempt + 1 == SCOPE_CONFIG_VERIFY_ATTEMPTS:
+                                raise
+                if action in ("ch1-probe", "channel-probe"):
+                    actual_ratio = self.setting_number(float(query(f":CHANnel{probe_channel}:PROBe?")),
+                                                       f"CH{probe_channel} probe ratio", positive=True)
+                    mismatches = [] if actual_ratio == ratio else [f"CH{probe_channel} probe ratio requested ×{ratio}, read ×{actual_ratio:g}"]
+                    return {"settings": {"channel": probe_channel, "probeRatio": actual_ratio}, "mismatches": mismatches}
                 settings = {
                     "timebaseSeconds": self.setting_number(
                         float(query(":TIMebase:MAIN:SCALe?")), "Timebase readback", positive=True,
                     ),
                     "channels": [],
                 }
+                if vernier:
+                    vernier_value = query(":TIMebase:VERNier?").upper()
+                    if vernier_value not in ("ON", "OFF", "1", "0"):
+                        raise ValueError("Invalid timebase vernier readback")
+                    settings["timebaseVernier"] = vernier_value in ("ON", "1")
+                if include_enabled_channels:
+                    settings["enabledChannels"] = []
+                    for number in range(1, 5):
+                        shown = query(f":CHANnel{number}:DISPlay?").upper()
+                        if shown in ("ON", "1"):
+                            settings["enabledChannels"].append(number)
+                        elif shown not in ("OFF", "0"):
+                            raise ValueError(f"Invalid CH{number} display state: {shown}")
                 channels = ([channel] if channel is not None else range(1, 5)) if action != "timebase" else []
                 for number in channels:
                     settings["channels"].append({
@@ -658,12 +977,42 @@ class RigolScope:
                             float(query(f":CHANnel{number}:OFFSet?")), "Offset readback",
                         ),
                     })
+                    if t06_channels:
+                        settings["channels"][-1]["probeRatio"] = self.setting_number(
+                            float(query(f":CHANnel{number}:PROBe?")), f"CH{number} probe ratio", positive=True)
                 actual = settings["channels"][0] if action == "apply" else settings
                 mismatches = [
                     f"{name}: requested {value:.12g}, read {actual[name]:.12g}"
                     for name, value in expected.items()
                     if not math.isclose(actual[name], value, rel_tol=1e-5, abs_tol=1e-15)
                 ]
+                if vernier and not settings["timebaseVernier"]:
+                    mismatches.append("Timebase vernier was not enabled")
+                for wanted, actual_channel in zip(t06_channels, settings["channels"]):
+                    if actual_channel["probeRatio"] != 10:
+                        mismatches.append(f"CH{wanted['channel']} probe ratio requested ×10, read ×{actual_channel['probeRatio']:g}")
+                    for field in ("scaleVolts", "offsetVolts"):
+                        actual_value = actual_channel[field]
+                        if not math.isclose(actual_value, wanted[field], rel_tol=1e-5, abs_tol=0.001):
+                            mismatches.append(f"CH{wanted['channel']} {field}: requested {wanted[field]:g}, read {actual_value:g}")
+                if trigger is not None:
+                    source_readback = query(":TRIGger:EDGe:SOURce?").upper()
+                    slope_readback = query(":TRIGger:EDGe:SLOPe?").upper()
+                    source_match = re.fullmatch(r"CHAN(?:NEL)?([1-4])", source_readback)
+                    actual_trigger = {
+                        "mode": query(":TRIGger:MODE?").upper(),
+                        "sourceChannel": int(source_match[1]) if source_match else None,
+                        "slope": {"POS": "rising", "POSITIVE": "rising", "NEG": "falling", "NEGATIVE": "falling"}.get(slope_readback),
+                        "coupling": query(":TRIGger:COUPling?").upper(),
+                        "levelVolts": self.setting_number(float(query(":TRIGger:EDGe:LEVel?")), "Trigger level readback"),
+                    }
+                    settings["trigger"] = actual_trigger
+                    for field, wanted in {"mode": "EDGE", "sourceChannel": source,
+                                          "slope": trigger["slope"], "coupling": "DC"}.items():
+                        if actual_trigger[field] != wanted:
+                            mismatches.append(f"Trigger {field}: requested {wanted}, read {actual_trigger[field]}")
+                    if not math.isclose(actual_trigger["levelVolts"], level, abs_tol=0.001):
+                        mismatches.append(f"Trigger level: requested {level:g} V, read {actual_trigger['levelVolts']:g} V")
                 return {"settings": settings, "mismatches": mismatches}
 
 
@@ -678,12 +1027,24 @@ class RigolGenerator:
     }
 
     def __init__(self, ip: str, port: int = DEFAULT_GENERATOR_PORT, timeout_s: float = 5.0) -> None:
-        self.connection = socket.create_connection((ip, port), timeout=timeout_s)
+        try:
+            self.connection = socket.create_connection((ip, port), timeout=timeout_s)
+        except OSError as error:
+            raise ConnectionError(f"DG4102 TCP connect {ip}:{port}: {str(error) or type(error).__name__}") from error
         self.connection.settimeout(timeout_s)
         self.timeout_s = timeout_s
         self.deadline = None
 
     def query(self, command: str) -> str:
+        try:
+            return self._query_once(command)
+        except (OSError, EOFError) as error:
+            error_type = TimeoutError if isinstance(error, TimeoutError) else ConnectionError
+            raise error_type(
+                f"DG4102 SCPI response to {command} failed: {str(error) or type(error).__name__}"
+            ) from error
+
+    def _query_once(self, command: str) -> str:
         def check_timeout():
             if self.deadline is not None:
                 remaining = self.deadline - time.monotonic()
@@ -886,7 +1247,17 @@ class ScopeCaptureStore:
 
     def __init__(self, root: Path, threshold: object, trial: object = None,
                  test_type: str = "threshold", latency_settings: dict = None, chip_threshold: int = None,
-                 pga_settings: dict = None, pga_generator: dict = None) -> None:
+                 pga_settings: dict = None, pga_generator: dict = None,
+                 threshold_metadata: dict = None) -> None:
+        self.threshold_metadata = {}
+        if threshold_metadata is not None:
+            encoding = threshold_encoding(threshold_metadata)
+            self.threshold_metadata["thresholdEncoding"] = encoding
+            raw_code = threshold_metadata.get("chipThresholdCode")
+            if raw_code is not None:
+                if chip_threshold is None or threshold_millivolts(raw_code, encoding) != chip_threshold:
+                    raise ValueError("Chip threshold raw code does not match the nominal threshold")
+                self.threshold_metadata["chipThresholdCode"] = raw_code
         if test_type not in ("threshold", "demo", "latency", "pga"):
             raise ValueError("Invalid capture test type")
         if test_type == "latency":
@@ -907,8 +1278,12 @@ class ScopeCaptureStore:
             raise ValueError("Enter a threshold/code without invalid filename characters")
         if trial is not None and (isinstance(trial, bool) or not isinstance(trial, int) or not 1 <= trial <= 999999):
             raise ValueError("Trial must be an integer from 1 to 999999, or blank")
-        self.root = Path(root).resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
+        self.root = Path(os.path.abspath(root))
+        maintenance = storage_maintenance_block(self.root)
+        if maintenance:
+            raise OSError("External storage is blocked for maintenance: " + maintenance["reason"])
+        preflight_storage(self.root)
+        self.capture_save_policy = capture_save_policy(self.root)
         run_label = threshold
         if test_type == "latency":
             frequency_mhz = self.latency_name_part(latency_settings["frequencyHz"] / 1_000_000)
@@ -919,7 +1294,8 @@ class ScopeCaptureStore:
             self.validate_pga_readback(pga_settings)
             run_label = f"{self.pga_run_label(pga_settings)}_{self.pga_generator_label(pga_generator)}"
         prefix = f"{run_label}_".casefold()
-        names = [entry.name.casefold() for entry in self.root.iterdir()]
+        names = [name.casefold() for name, _ in iter_runs(self.root, kind="manual")]
+        names += [entry.name.casefold() for entry in self.root.iterdir()]
         maximum = 0
         for name in names:
             if name.startswith(prefix):
@@ -934,10 +1310,13 @@ class ScopeCaptureStore:
             lower = base_name.casefold()
             if any(name == lower or name.startswith(lower + ".") or name.startswith(lower + "_") for name in names):
                 raise ValueError("A record already exists for this threshold and trial")
-            directory = self.root / base_name
             # mkdir is exclusive across tabs/processes; never reuse an existing run.
             try:
-                directory.mkdir()
+                directory = create_manual_path(self.root, base_name, {
+                    "testType": test_type, "threshold": threshold,
+                    "latencySettings": latency_settings, "pgaSettings": pga_settings,
+                    "generator": pga_generator, "chipThresholdMillivolts": chip_threshold,
+                })
                 break
             except FileExistsError:
                 if trial is not None:
@@ -965,10 +1344,12 @@ class ScopeCaptureStore:
         info = self.channels[self.active_channel]
         if info["received"] != info["info"]["points"]:
             raise ValueError("Incomplete channel memory data")
-        self.writer.flush()
-        os.fsync(self.writer.fileno())
-        self.writer.close()
-        self.writer = None
+        writer, self.writer = self.writer, None
+        try:
+            writer.flush()
+            os.fsync(writer.fileno())
+        finally:
+            writer.close()
 
     def write_event(self, event: dict) -> None:
         state = event.get("state")
@@ -1042,16 +1423,40 @@ class ScopeCaptureStore:
                 or any(item["received"] != item["info"]["points"] for item in self.channels.values())):
             raise ValueError("Full memory capture did not complete")
         self.close_channel()
+        required_files = [f"{self.base_name}_CH{channel}.csv" for channel in self.header["enabledChannels"]]
+        if capture.get("screenshotStatus") == "saved":
+            required_files.append(f"{self.base_name}.jpg")
+        elif capture.get("screenshotStatus") != "missing":
+            raise ValueError("Capture did not report screenshot completion status")
+        if set(self.files) != set(required_files):
+            raise ValueError("Capture file manifest does not include every required RAW or image file")
+        for filename in required_files:
+            path = self.directory / filename
+            if not path.is_file() or path.is_symlink() or path.stat().st_size == 0:
+                raise ValueError(f"Missing required saved capture file: {filename}")
+        filename = f"{self.base_name}.json"
+        missing_required_image = (self.capture_save_policy.get("requireScreenshot") is True
+                                  and capture.get("screenshotStatus") != "saved")
+        if missing_required_image:
+            required_files.append(f"{self.base_name}.jpg")
         metadata = {
-            **capture, "schemaVersion": 3, "complete": True, "threshold": self.threshold,
+            **capture, "schemaVersion": 3, "complete": not missing_required_image, "threshold": self.threshold,
+            "captureSavePolicy": self.capture_save_policy,
+            **({"missingRequiredFiles": [f"{self.base_name}.jpg"]} if missing_required_image else {}),
             "testType": self.test_type, "latencySettings": self.latency_settings,
             "pgaSettings": self.pga_settings,
             "chipThresholdMillivolts": self.chip_threshold,
+            **self.threshold_metadata,
             "trial": self.trial, "build": build, "savedAt": time.time(),
             "bridgeBuild": BRIDGE_BUILD,
             "captureTime": datetime.fromtimestamp(capture["capturedAt"], timezone.utc).isoformat(),
             "savedTime": datetime.now(timezone.utc).isoformat(),
-            "savedPath": str(self.directory), "files": list(self.files),
+            "savedPath": str(self.directory), "files": [*self.files, filename],
+            "captureCommitVersion": 1, "requiredFiles": required_files,
+            "rawFiles": {name: {"bytes": (self.directory / name).stat().st_size,
+                                 "points": self.channels[channel]["received"]}
+                         for channel in self.header["enabledChannels"]
+                         for name in [f"{self.base_name}_CH{channel}.csv"]},
         }
         if assessment is not None:
             metadata["assessment"] = assessment
@@ -1061,17 +1466,22 @@ class ScopeCaptureStore:
                 metadata["latencyAnalysis"] = analyze_latency(self.directory, self.base_name, metadata)
             except (OSError, ValueError, TypeError) as error:
                 metadata["latencyAnalysis"] = {"status": "error", "reason": str(error)}
-        filename = f"{self.base_name}.json"
         with (self.directory / filename).open("x", encoding="utf-8") as stream:
             json.dump(metadata, stream, ensure_ascii=False, indent=2, allow_nan=False)
             stream.flush()
             os.fsync(stream.fileno())
         self.files.append(filename)
+        if missing_required_image:
+            message = ("RAW CSV and metadata retained, but the required screenshot is missing. "
+                       "Capture remains INCOMPLETE; retry the same test condition.")
+            self.marker.write_text(message + "\n", encoding="utf-8")
+            raise ValueError(message)
         self.marker.unlink()
+        archive = self.queue_archive()
         return {**capture, "savedPath": str(self.directory), "baseName": self.base_name,
                 "trial": self.trial, "threshold": self.threshold, "files": list(self.files),
                 "assessment": assessment, "testType": self.test_type,
-                "latencyAnalysis": metadata.get("latencyAnalysis")}
+                "latencyAnalysis": metadata.get("latencyAnalysis"), "archive": archive}
 
     def fail(self, error: Exception, stage: str) -> None:
         """Keep enough diagnostics beside partial data without marking it complete."""
@@ -1084,6 +1494,16 @@ class ScopeCaptureStore:
         # the successful measurement JSON or imported as measurement data.
         self.marker.write_text("Capture failed. This record is INCOMPLETE.\n"
                                + json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def queue_archive(self):
+        try:
+            archive = request_archive(self.directory)
+            if isinstance(archive, dict) and archive.get("state") == "error":
+                logging.error("Capture saved but archive request failed for %s: %s", self.directory, archive.get("error"))
+            return archive
+        except (OSError, ValueError, RuntimeError) as error:
+            logging.exception("Capture retained but archive request failed for %s", self.directory)
+            return {"state": "error", "queued": False, "error": str(error)}
 
     def close(self) -> None:
         if self.writer is not None:
@@ -1151,8 +1571,8 @@ class SiglentSupply:
         channel = command.get("channel")
         if isinstance(channel, bool) or not isinstance(channel, int) or channel not in (1, 2):
             raise ValueError("SPD3303X channel must be 1 or 2")
-        if action not in ("read", "apply", "output"):
-            raise ValueError("SPD3303X supports read, apply, or output")
+        if action not in ("read", "apply", "output", "batch-voltage"):
+            raise ValueError("SPD3303X supports read, apply, output, or batch-voltage")
         if action == "output" and not isinstance(command.get("enabled"), bool):
             raise ValueError("SPD3303X output enabled must be a boolean")
         expected = {}
@@ -1162,8 +1582,25 @@ class SiglentSupply:
                 if not 0 <= value <= maximum:
                     raise ValueError(f"{key} must be between 0 and {maximum}")
                 expected[key] = value
+        if action == "batch-voltage":
+            voltage = RigolScope.setting_number(command.get("voltage"), "Batch voltage")
+            restore = command.get("restoreVoltage", False)
+            if type(restore) is not bool:
+                raise ValueError("restoreVoltage must be a boolean")
+            if (not restore and voltage not in (3.0, 5.0, 5.5)) or (restore and not 0 <= voltage <= 6):
+                raise ValueError("Batch voltage must be 3, 5, or 5.5 V; a saved restore value must be within 0–6 V")
+            current = RigolScope.setting_number(command.get("expectedCurrent"), "Saved current limit")
+            if not 0 <= current <= 3.2:
+                raise ValueError("Saved current limit must be between 0 and 3.2 A")
+            expected = {"voltage": voltage, "current": current}
         deadline = time.monotonic() + 10
-        with socket.create_connection((self.ip, self.port), timeout=4) as connection:
+        try:
+            connection = socket.create_connection((self.ip, self.port), timeout=4)
+        except OSError as error:
+            raise ConnectionError(
+                f"SPD3303X TCP connect {self.ip}:{self.port}: {str(error) or type(error).__name__}"
+            ) from error
+        with connection:
             def check_timeout() -> None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1177,6 +1614,15 @@ class SiglentSupply:
                     connection.sendall(f"{text}\n".encode("ascii"))
 
                 def query(text: str) -> str:
+                    try:
+                        return query_once(text)
+                    except (OSError, EOFError) as error:
+                        error_type = TimeoutError if isinstance(error, TimeoutError) else ConnectionError
+                        raise error_type(
+                            f"SPD3303X SCPI response to {text} failed: {str(error) or type(error).__name__}"
+                        ) from error
+
+                def query_once(text: str) -> str:
                     send(text)
                     for _ in range(4):
                         check_timeout()
@@ -1200,12 +1646,47 @@ class SiglentSupply:
                         raise ValueError("Invalid SPD3303X status readback")
                     return int(value, 16)
 
-                if action in ("apply", "output"):
+                if action in ("apply", "output", "batch-voltage"):
                     status = read_status()
                     if ((status >> 2) & 3) != 1:
                         raise ValueError("Select independent mode on the SPD3303X before changing settings or output")
                     if status & (1 << (channel + 5)):
                         raise ValueError(f"Turn off the CH{channel} timer before changing settings or output")
+                if action == "batch-voltage":
+                    # A campaign is permitted to change only this voltage. Keep
+                    # the saved current limit and every output state unchanged.
+                    # Never turn a disconnected or powered-off fixture on here.
+                    if not status & (1 << (channel + 3)):
+                        raise ValueError(f"CH{channel} output must already be on before batch voltage changes")
+                    previous = {
+                        "channel": channel,
+                        "voltage": RigolScope.setting_number(float(query(f"CH{channel}:VOLTage?")), "Previous voltage"),
+                        "current": RigolScope.setting_number(float(query(f"CH{channel}:CURRent?")), "Previous current limit"),
+                        "output": True,
+                    }
+                    if not 0 <= previous["voltage"] <= 32 or not 0 <= previous["current"] <= 3.2:
+                        raise ValueError("SPD3303X readback is outside supported ranges")
+                    if not math.isclose(previous["current"], expected["current"], rel_tol=1e-6, abs_tol=1e-9):
+                        raise ValueError("Saved supply current limit changed; batch voltage was not written")
+                    # No transport retry or recursive replay: a lost reply after
+                    # this write requires a fresh read, not another voltage write.
+                    send(f"CH{channel}:VOLTage {expected['voltage']:.12g}")
+                    actual = {
+                        "channel": channel,
+                        "voltage": RigolScope.setting_number(float(query(f"CH{channel}:VOLTage?")), "Voltage readback"),
+                        "current": RigolScope.setting_number(float(query(f"CH{channel}:CURRent?")), "Current limit readback"),
+                    }
+                    if not 0 <= actual["voltage"] <= 32 or not 0 <= actual["current"] <= 3.2:
+                        raise ValueError("SPD3303X readback is outside supported ranges")
+                    actual_status = read_status()
+                    if (actual_status ^ status) & 0xfc:
+                        raise RuntimeError("Supply mode, timer or output state changed during batch voltage adjustment; read the instrument before continuing")
+                    actual["output"] = bool(actual_status & (1 << (channel + 3)))
+                    mismatches = [key for key, value in expected.items()
+                                  if not math.isclose(actual[key], value, rel_tol=1e-6, abs_tol=1e-9)]
+                    return {"identity": identity, "settings": actual, "mismatches": mismatches,
+                            "previousSettings": previous, "voltageOnly": True,
+                            "readbackKind": "programmed-setpoints", "restoreVoltage": restore}
                 if action == "apply":
                     send(f"CH{channel}:CURRent {expected['current']:.12g}")
                     current = RigolScope.setting_number(float(query(f"CH{channel}:CURRent?")), "Current limit readback")
@@ -1246,7 +1727,25 @@ class SiglentSupply:
                 else:
                     actual_status = read_status()
                 settings["output"] = bool(actual_status & (1 << (channel + 3)))
-                return {"settings": settings, "mismatches": mismatches}
+                result = {"identity": identity, "settings": settings, "mismatches": mismatches,
+                          "readbackKind": "programmed-setpoints"}
+                if action == "read":
+                    measured_voltage = RigolScope.setting_number(
+                        float(query(f"MEASure:VOLTage? CH{channel}")), "Measured output voltage")
+                    measured_current = RigolScope.setting_number(
+                        float(query(f"MEASure:CURRent? CH{channel}")), "Measured output current")
+                    if not 0 <= measured_voltage <= 32 or not 0 <= measured_current <= 3.2:
+                        raise ValueError("SPD3303X output measurement is outside supported ranges")
+                    result["measurement"] = {
+                        "channel": channel,
+                        "measuredVoltageVolts": measured_voltage,
+                        "measuredCurrentAmps": measured_current,
+                        "outputEnabled": settings["output"],
+                        "measuredAt": datetime.now(timezone.utc).isoformat(),
+                        "source": "SPD3303X MEASure:VOLTage?/CURRent?",
+                        "readbackKind": "measured-output",
+                    }
+                return result
 
 
 class WebSocketClient:
@@ -1444,7 +1943,7 @@ class BridgeState:
     ) -> None:
         self.lock = threading.RLock()
         self.scope_control_lock = threading.Lock()
-        self.runs_directory = Path(runs_directory).resolve()
+        self.runs_directory = Path(os.path.abspath(runs_directory))
         self.supply_control_lock = threading.Lock()
         self.generator_control_lock = threading.Lock()
         self.clients: set[WebSocketClient] = set()
@@ -1578,6 +2077,10 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
                 "bridgeBuild": BRIDGE_BUILD,
                 "scopeIp": self.bridge.scope_ip,
                 "clients": len(self.bridge.clients),
+                **storage_health(self.bridge.runs_directory),
+                "scopeBusy": self.bridge.scope_control_lock.locked(),
+                "generatorBusy": self.bridge.generator_control_lock.locked(),
+                "supplyBusy": self.bridge.supply_control_lock.locked(),
             }).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -1586,7 +2089,7 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
 
-        websocket_paths = ("/scope", "/video", "/scope-control", "/generator", "/supply", "/instruments")
+        websocket_paths = ("/scope", "/video", "/scope-control", "/generator", "/supply", "/instruments", "/t06", "/t06-batch")
         if path not in websocket_paths or self.headers.get("Upgrade", "").lower() != "websocket":
             payload = (
                 b"RIGOL scope bridge is running. Use ws://127.0.0.1:8765/video "
@@ -1623,6 +2126,16 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         client = WebSocketClient(self.connection, self.rfile, self.wfile)
+        if path == "/t06-batch":
+            self.close_connection = True
+            serve_t06_batch(client, self.bridge, prepare_job=lambda store, command:
+                prepare_campaign_job(self.bridge, store, command, SiglentSupply, RigolGenerator),
+                cooldown=lambda store, command: cooldown_command(self.bridge, store, command, RigolGenerator))
+            return
+        if path == "/t06":
+            self.close_connection = True
+            serve_t06(client, self.bridge, RigolScope, RigolGenerator, BRIDGE_BUILD, supply_class=SiglentSupply)
+            return
         if path == "/instruments":
             self.handle_instruments(client)
             return
@@ -1761,6 +2274,14 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
                     command = json.loads(payload.decode("utf-8"))
                     if not isinstance(command, dict):
                         raise ValueError("Scope command must be a JSON object")
+                    if command.get("type") == "capture-save":
+                        # Validate storage before scope construction or generator reads.
+                        maintenance = storage_maintenance_block(self.bridge.runs_directory)
+                        if maintenance:
+                            raise OSError("External storage is blocked for maintenance: " + maintenance["reason"])
+                        if is_managed(self.bridge.runs_directory) and (command.get("protocol") != 3 or command.get("destination") != "bridge"):
+                            raise ValueError("Managed external storage requires bridge capture protocol 3; custom browser destinations are disabled")
+                        preflight_storage(self.bridge.runs_directory)
                     if command.get("type") == "capture-assess":
                         stage = 'assessing saved CSV files'
                         latest = command.get("latest") is True
@@ -1772,9 +2293,7 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
                                 or not re.fullmatch(r"[A-Za-z0-9._-]{1,90}", base_name)
                                 or base_name.endswith((".", " ")) or base_name in (".", "..")):
                             raise ValueError("Invalid saved run name")
-                        directory = (root / base_name).resolve()
-                        if directory.parent != root or not directory.is_dir():
-                            raise ValueError("Saved run was not found in the default runs folder")
+                        directory = resolve_id(root, base_name, kind="manual")
                         assessment = analyze_capture(directory, base_name)
                         client.send_json({"type": "scope-control", "state": "ok",
                                           "assessment": assessment, "baseName": base_name})
@@ -1786,8 +2305,8 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
                                 or not re.fullmatch(r"latency_(?:[1-9]\d{0,5}|\d+(?:p\d+)?MHz_\d+(?:p\d+)?Vpp_\d+(?:p\d+)?mV_[1-9]\d{0,5})", base_name)):
                             raise ValueError("Invalid latency run name")
                         root = self.bridge.runs_directory.resolve()
-                        directory = (root / base_name).resolve()
-                        if directory.parent != root or not directory.is_dir() or (directory / "INCOMPLETE.txt").exists():
+                        directory = resolve_id(root, base_name, kind="manual")
+                        if (directory / "INCOMPLETE.txt").exists():
                             raise ValueError("Complete latency run not found")
                         if not all((directory / f"{base_name}_CH{channel}.csv").is_file() for channel in (1, 2, 3, 4)):
                             raise ValueError("Latency run must contain four channel CSV files")
@@ -1827,7 +2346,9 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
                                     pga_generator = reader() if reader is not None else None
                                 store = ScopeCaptureStore(self.bridge.runs_directory, command.get("threshold"), command.get("trial"),
                                                           test_type, latency_settings, command.get("chipThresholdMillivolts"),
-                                                          command.get("pgaSettings"), pga_generator)
+                                                          command.get("pgaSettings"), pga_generator,
+                                                          {key: command[key] for key in ("thresholdEncoding", "chipThresholdCode")
+                                                           if key in command} or None)
                                 saved_path = str(store.directory)
                                 try:
                                     def save_event(event):
@@ -2131,7 +2652,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--scope-ip", default=DEFAULT_SCOPE_IP, help="RIGOL oscilloscope IP")
     parser.add_argument("--scope-port", type=int, default=DEFAULT_SCOPE_PORT, help="RIGOL raw SCPI port")
     parser.add_argument("--interval-ms", type=int, default=DEFAULT_INTERVAL_MS, help="Screenshot interval")
-    parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIRECTORY, help="Default local capture directory (default: runs beside scope_bridge.py)")
+    parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIRECTORY, help="Source capture directory (default: E:/runs)")
+    parser.add_argument("--archive-dir", type=Path, default=DEFAULT_ARCHIVE_DIRECTORY, help="Local lossless campaign archive directory")
+    parser.add_argument("--skip-archive-recovery", action="store_true",
+                        help="Start the service without resuming existing archive requests")
     parser.add_argument(
         "--allowed-origin",
         action="append",
@@ -2178,6 +2702,17 @@ def main() -> int:
         raise SystemExit("--tls-cert and --tls-key must be provided together")
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    storage_ready = initialize_storage_for_service(args.runs_dir, args.archive_dir)
+    # Resume only unsuspended backup requests after source identity/preflight
+    # passed. This never starts a measurement or a historical migration.
+    if storage_ready and not getattr(args, "skip_archive_recovery", False) and is_managed(args.runs_dir):
+        try:
+            from run_archive import retry_pending
+            pending = retry_pending(args.archive_dir)
+            if pending:
+                logging.info("Recovered %d pending lossless archive requests", len(pending))
+        except (OSError, ValueError, RuntimeError) as error:
+            logging.error("Could not recover pending archive requests: %s", error)
     allowed_origins = args.allowed_origins or [
         "https://bestjourin.github.io",
     ]

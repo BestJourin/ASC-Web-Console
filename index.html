@@ -8,7 +8,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sivy ASC Register Console</title>
   <link rel="icon" type="image/svg+xml" href="./assets/sivy_logo.svg?v=20260629-logo">
-  <link rel="stylesheet" href="./styles.css?v=20261119-pga-monitor">
+  <link rel="stylesheet" href="./styles.css?v=20261126-pga-comparison">
 </head>
 <body>
   <main class="shell">
@@ -193,17 +193,17 @@
               <div class="generator-grid">
                 <label>电源 IP<input id="supplyIp" type="text" inputmode="decimal" value="192.168.110.12" placeholder="请输入仪器 IP" autocomplete="off"></label>
                 <label>电源通道<select id="supplyChannel"><option value="1">CH1</option><option value="2">CH2</option></select></label>
-                <label>设定电压（V）<input id="supplyVoltage" type="number" min="0" max="32" step="0.001" placeholder="先读取或输入"></label>
-                <label>最大电流（A）<input id="supplyCurrent" type="number" min="0" max="3.2" step="0.001" placeholder="先读取或输入"></label>
+                <label>电压设定值（V）<input id="supplyVoltage" type="number" min="0" max="32" step="0.001" placeholder="先读取或输入"></label>
+                <label>限流设定值（A）<input id="supplyCurrent" type="number" min="0" max="3.2" step="0.001" placeholder="先读取或输入"></label>
               </div>
               <div class="button-row generator-actions">
-                <button id="supplyReadBtn" type="button">读取当前设置</button>
+                <button id="supplyReadBtn" type="button">读取设定与实测值</button>
                 <button id="supplyApplyBtn" type="button" class="primary">应用电压与最大电流</button>
                 <button id="supplyOutputOnBtn" type="button">开启当前通道输出</button>
                 <button id="supplyOutputOffBtn" type="button">关闭当前通道输出</button>
               </div>
               <p id="supplyOutputStatus" class="generator-summary idle" role="status" aria-live="polite">输出状态尚未读取。</p>
-              <p id="supplySummary" class="generator-summary idle" role="status" aria-live="polite">填写电源 IP，选择通道后设置电压与最大电流。</p>
+              <p id="supplySummary" class="generator-summary idle" role="status" aria-live="polite">读取会分别显示电压／限流设定值与电源端实际输出电压／电流。</p>
               <p class="generator-note">共用现有数据桥。应用参数保持输出开关状态；开启或关闭输出仅操作所选通道，使用仪器中已生效的参数。修改参数后请先应用。请使用独立模式并关闭该通道定时器。</p>
             </div>
           </details>
@@ -339,8 +339,8 @@
               <p class="scope-settings-note">延时测试的三个输入框是本次记录和计算参数，不会自动设置发生器。请先在发生器设置 2.5 MHz 方波、2 Vpp，检查实际回读；CH1/CH2 接输入差分正/负，CH3/CH4 接输出差分脉冲正/负。示波器请手动设置足够高的采样率并采集至少 5 个周期。</p>
             </div>
             <div class="button-row scope-capture-actions">
-              <button id="scopeCaptureDefaultBtn" type="button">使用默认 runs 文件夹</button>
-              <button id="scopeCaptureFolderBtn" type="button">选择其他保存文件夹</button>
+              <button id="scopeCaptureDefaultBtn" type="button">使用 D 盘源数据目录</button>
+              <button id="scopeCaptureFolderBtn" type="button" disabled title="统一保存到数据桥管理的 D 盘目录">统一由数据桥保存</button>
               <button id="scopeCaptureSaveBtn" type="button" class="primary">暂停并保存数据</button>
             </div>
             <div class="scope-capture-fields scope-assess-fields">
@@ -350,7 +350,7 @@
                 <button id="scopeAssessLatestBtn" type="button">判定最新记录</button>
               </div>
             </div>
-            <p id="scopeCaptureFolder" class="scope-settings-note">默认保存文件夹（数据桥所在电脑）：D:\ASC-Web-Console\runs</p>
+            <p id="scopeCaptureFolder" class="scope-settings-note">原始数据 E:\runs；整轮完成后统一无损归档到 D:\ASC-Web-Console\runs，每轮独立文件夹，暂停保留原始数据等待续测。</p>
             <p id="scopeCaptureHelp" class="scope-settings-note">阈值测试按“阈值mV_次数”命名，例如 32_1；延时测试文件夹包含频率、幅值和阈值，例如 latency_2p5MHz_2Vpp_1248mV_1。两类记录在文件名上可直接区分。</p>
             <p id="scopeCaptureStatus" class="scope-settings-status idle" role="status" aria-live="polite">连接芯片后保存；每次保存自动回读 CH1 阈值，次数可留空。</p>
             <p id="scopePulseVerdict" class="scope-settings-status idle" role="status" aria-live="polite">点击判定后显示上下脉冲数量与平均触发电压。</p>
@@ -362,6 +362,216 @@
           </div>
         </section>
       </div>
+    </section>
+
+    <section id="t06Baseline" class="panel automation-panel" aria-labelledby="t06Title">
+      <div class="panel-head automation-heading"><div><p class="automation-eyebrow" data-t06-en="SINGLE CONDITION">单组采集</p><h2 id="t06Title" data-t06-en="T06 · CH1 threshold baseline">T06 · CH1 阈值自动化基线</h2></div><span class="automation-badge" data-t06-en="2 cycles · Raw data + assessment">两周期 · 原始数据与判定分开保存</span></div>
+      <p class="scope-settings-note automation-intro" data-t06-en="Fix one input, PGA and VRH setting, then sweep thresholds. T06 saves two cycles per threshold, targeting 100,000 real points per channel; the actual count follows the instrument limit.">固定一组输入、PGA 与 VRH，逐档扫描阈值。每档保存两个周期，目标每通道 10 万真实点，受仪器限制时保存实际最大点数。</p>
+
+      <div class="automation-config-grid">
+      <section class="scope-settings automation-card" aria-labelledby="t06ConditionsTitle">
+        <div class="scope-settings-heading"><h3 id="t06ConditionsTitle" data-t06-en="Run conditions">本轮测试条件</h3></div>
+        <div class="scope-capture-fields">
+        <label><span data-t06-en="CH1 PGA gain">CH1 PGA 增益</span>
+          <select id="t06GainCode">
+            <option value="current" data-t06-en="Keep current">保持当前</option>
+            <option value="0">0x0 · 0.5×</option><option value="1">0x1 · 0.667×</option>
+            <option value="2">0x2 · 0.8×</option><option value="3" selected>0x3 · 1×</option>
+            <option value="4">0x4 · 1.333×</option><option value="5">0x5 · 2×</option>
+            <option value="6">0x6 · 2.667×</option><option value="7">0x7 · 4×</option>
+            <option value="8" data-t06-en="0x8 · 0.25× (low noise)">0x8 · 0.25×（低噪声）</option>
+            <option value="9" data-t06-en="0x9 · 0.333× (low noise)">0x9 · 0.333×（低噪声）</option>
+            <option value="10" data-t06-en="0xA · 0.4× (low noise)">0xA · 0.4×（低噪声）</option>
+            <option value="11" data-t06-en="0xB · 0.5× (low noise)">0xB · 0.5×（低噪声）</option>
+            <option value="12" data-t06-en="0xC · 0.667× (low noise)">0xC · 0.667×（低噪声）</option>
+            <option value="13" data-t06-en="0xD · 1× (low noise)">0xD · 1×（低噪声）</option>
+            <option value="14" data-t06-en="0xE · 1.333× (low noise)">0xE · 1.333×（低噪声）</option>
+            <option value="15" data-t06-en="0xF · 2× (low noise)">0xF · 2×（低噪声）</option>
+          </select>
+        </label>
+        <label><span data-t06-en="VRH reference mode (all chip channels)">VRH 基准模式（芯片全通道）</span>
+          <select id="t06VrhMode" aria-describedby="t06VrhNote">
+            <option value="current" data-t06-en="Keep current">保持当前</option>
+            <option value="0" data-t06-en="00b · Internal reference (default)" selected>00b · 内部基准（默认）</option>
+            <option value="1" data-t06-en="01b · Internal reference">01b · 内部基准</option>
+            <option value="2" data-t06-en="10b · External reference input">10b · 外部基准输入</option>
+            <option value="3" data-t06-en="11b · Internal reference output">11b · 内部基准输出</option>
+          </select>
+        </label>
+        <label><span data-t06-en="Input frequency (Hz)">输入频率（Hz）</span><input id="t06FrequencyHz" type="number" min="0.001" max="50000000" step="any" value="1000" required></label>
+        <label><span data-t06-en="Differential input amplitude (Vpp)">差分输入幅度（峰峰值 Vpp）</span><input id="t06AmplitudeVpp" type="number" min="0.001" max="8" step="any" value="3" aria-describedby="t06AmplitudeNote" required></label>
+        <label><span data-t06-en="Start threshold (mV)">起始阈值（mV）</span><input id="t06StartMv" type="number" min="8" max="2040" step="8" value="8" required></label>
+        <label><span data-t06-en="End threshold (mV)">结束阈值（mV）</span><input id="t06EndMv" type="number" min="8" max="2040" step="8" value="2040" required></label>
+        </div>
+        <p class="scope-settings-note" data-t06-en="Threshold encoding: 0x01 = 8 mV; 0xFF = 2040 mV. New sweeps cover codes 0x01–0xFF. Resumed runs retain their saved code mapping.">阈值编码：0x01 = 8 mV，0xFF = 2040 mV。新扫档使用 0x01–0xFF；续扫保持原记录的编码。</p>
+        <div class="scope-settings-heading automation-subheading"><h3 data-t06-en="Internal power conditions · single run only">芯片内部功耗 · 仅本单组使用</h3></div>
+        <div class="scope-capture-fields" id="t06PowerFields"></div>
+        <p class="scope-settings-note" data-t06-en="Five independent internal power settings, 25%–200%. Keep current reads the setting at startup. The selected levels are applied and verified before acquisition, then held fixed during the sweep.">五项内部功耗可分别选择 25%–200%。保持当前会在开始时回读。采集前应用并校验所选挡位，整轮固定使用。</p>
+        <div class="scope-settings-status idle" role="status" aria-live="polite" aria-atomic="true">
+          <div id="t06ConditionsSummary"></div>
+          <div id="t06SignalSlope"></div>
+          <div id="t06SamplingPlan"></div>
+        </div>
+
+
+      </section>
+      <section class="scope-settings automation-card" aria-labelledby="t06ScopeSettingsTitle">
+        <div class="scope-settings-heading"><h3 id="t06ScopeSettingsTitle" data-t06-en="Oscilloscope channels and trigger">示波器通道与触发</h3></div><p class="scope-settings-note" data-t06-en="Shared with the batch below. CH1–CH4 reset to ×10 before every condition.">下方批量测试共用这组设置，每组开始前四路重新设为 ×10。</p>
+        <div class="scope-settings-table-wrap">
+          <table class="scope-settings-table">
+            <thead><tr>
+              <th scope="col" data-t06-en="Channel">通道</th>
+              <th scope="col" data-t06-en="Vertical scale">垂直量程</th>
+              <th scope="col" data-t06-en="Vertical offset">垂直偏移</th>
+            </tr></thead>
+            <tbody id="t06ScopeChannels"></tbody>
+          </table>
+        </div>
+        <div class="button-row scope-capture-actions">
+          <button id="t06Ch1ProbeOneBtn" type="button" data-t06-en="Set CH1 to ×1">设 CH1 为 ×1</button>
+          <button id="t06Ch1ProbeTenBtn" type="button" data-t06-en="Set CH1 to ×10">设 CH1 为 ×10</button>
+        </div>
+        <p id="t06Ch1ProbeStatus" class="scope-settings-status idle" role="status" aria-live="polite" hidden></p>
+        <p class="scope-settings-note" data-t06-en="Every start or resume resets CH1–CH4 probe attenuation to ×10, reapplies scale and offset, and verifies each channel before generator output starts.">每次开始或续跑都会将 CH1–CH4 探头倍率重新设为 ×10，再应用量程和偏置；四路回读确认后才开启发生器输出。</p>
+        <div class="scope-capture-fields">
+          <label><span data-t06-en="Target saved points per channel">每通道目标保存点数</span>
+            <select id="t06MemoryDepth" aria-describedby="t06MemoryDepthNote">
+              <option value="10000" data-t06-en="10,000 points · Fast">1 万点 · 快速</option>
+              <option value="100000" data-t06-en="100,000 points" selected>10 万点</option>
+              <option value="1000000" data-t06-en="1,000,000 points">100 万点</option>
+            </select>
+          </label>
+          <label><span data-t06-en="Edge trigger source">边沿触发源</span>
+            <select id="t06TriggerSource"><option value="1">CH1</option><option value="2">CH2</option><option value="3">CH3</option><option value="4">CH4</option></select>
+          </label>
+          <label><span data-t06-en="Trigger slope">触发边沿</span>
+            <select id="t06TriggerSlope"><option value="rising" data-t06-en="Rising">上升沿</option><option value="falling" data-t06-en="Falling">下降沿</option></select>
+          </label>
+          <label><span data-t06-en="Trigger level (V)">触发电平（V）</span>
+            <input id="t06TriggerLevel" type="number" step="any" inputmode="text" aria-describedby="t06ScopeSettingsNote">
+          </label>
+        </div>
+
+
+
+      </section>
+      </div>
+      <details class="automation-details" id="t06HelpDetails"><summary data-t06-en="Wiring, sampling limits and threshold assessment">接线要求、采样限制与判定方法</summary><div class="automation-details-body">
+      <p class="scope-settings-note" data-t06-en="Use the biased differential fixture and match the generator load setting to its termination. Connect scope CH1/CH2 to AIN1P/N and CH3/CH4 to AIN1UP/DP. Enable chip CH1 and choose normal sampling (T_SAMP_PD=0).">请使用带共模偏置的差分夹具，发生器负载设置须与实际终端匹配。示波器 CH1/CH2 接 AIN1P/N，CH3/CH4 接 AIN1UP/DP。启用芯片 CH1 并设为正常采样（T_SAMP_PD=0）。</p>
+        <p id="t06VrhNote" class="scope-settings-note" data-t06-en="VRH 10b needs an external reference on the VRH pin. For 11b, disconnect any external drive from the pin before starting.">VRH 选择 10b 时请向 VRH 引脚提供外部基准。选择 11b 时请在启动前断开引脚的外部驱动。</p>
+        <p id="t06AmplitudeNote" class="scope-settings-note" data-t06-en="Set the amplitude for your supply and bias. The datasheet's differential design targets are up to 6 Vpp at AVDD 5 V / common mode 2.7 V, and up to 8 Vpp at AVDD 6 V / common mode 3.2 V.">幅度须与供电和偏置匹配。资料中的差分输入设计目标为 AVDD 5 V／共模 2.7 V 时最高 6 Vpp，AVDD 6 V／共模 3.2 V 时最高 8 Vpp。</p>
+        <p id="t06MemoryDepthNote" class="scope-settings-note" data-t06-en="Target sample rate = points × frequency / 2. For 100,000 points: 1 kHz needs 50 MSa/s. Four channels are limited to 2 GSa/s: at 100 kHz, save the maximum 40,000 real points over two cycles. Available scope rate settings may also limit the count. No interpolation is used.">目标采样率 = 点数 × 频率 ÷ 2。10 万点时，1 kHz 需要 50 MSa/s。四通道最高 2 GSa/s，100 kHz 时两周期最多保存 4 万个真实点。若受仪器采样率档位限制，也按实际能力保存，不通过插值补点。</p>
+        <p id="t06ScopeSettingsNote" class="scope-settings-note" data-t06-en="T06 applies these settings at the start and runs the scope in Auto sweep. A blank trigger level uses the channel display center. After each threshold readback, T06 waits 0.5 s, pauses and saves the trace, then resumes acquisition and waits another 0.5 s before proceeding.">开始测试时应用这组设置，示波器使用自动触发连续采集。触发电平留空时使用通道显示中心电压。每档阈值回读后等待 0.5 秒，再暂停并保存波形，然后恢复采集并等待 0.5 秒。</p>
+        <p class="scope-settings-note" data-t06-en="T06 starts CH1 and CH2 at 500 mV/div for the default 3 Vpp differential input. A 100 mV/div range can clip this input.">T06 的 CH1 和 CH2 初始量程为 500 mV/div，对应默认 3 Vpp 差分输入。该输入在 100 mV/div 下可能削顶。</p>
+      <p class="scope-settings-note" data-t06-en="An event occurs when UP or DOWN rises through 2.5 V. Estimate the differential input at consecutive events, then subtract: for example, 1.10 V and 1.14 V give a 40 mV UP step. UP and DOWN are averaged separately. Pulse-adjacent averaging checks event voltage; the before/after difference of a single pulse is not a threshold.">UP 或 DOWN 上升沿跨过 2.5 V 时记为事件。先估计相邻事件的差分输入电压，再相减：例如两次 UP 分别为 1.10 V、1.14 V，这次阈值为 40 mV。UP、DOWN 分开平均；脉冲附近均值用于核对事件电压，单个脉冲前后之差不作为阈值。</p>
+      </div></details>
+
+      <div class="automation-run-area">
+      <div class="button-row scope-capture-actions">
+        <button id="t06StartBtn" type="button" class="primary" data-t06-en="Start T06 baseline" disabled>开始 T06 基线</button>
+        <button id="t06ResumeBtn" type="button" data-t06-en="Resume last interrupted T06 run" disabled>续扫上次中断的 T06</button>
+        <button id="t06StopBtn" type="button" data-t06-en="End sweep after this step" disabled>当前档完成后结束扫档</button>
+      </div>
+      <p id="t06Status" class="scope-settings-status idle" role="status" aria-live="polite">连接芯片 BLE，并准备信号发生器与示波器。</p>
+      <div id="t06LastCapture" class="scope-settings-status idle" role="status" aria-live="polite" aria-atomic="true" hidden>
+        <div id="t06Assessment"></div>
+        <div id="t06Sampling"></div>
+      </div>
+      </div>
+    </section>
+
+    <section id="t06PgaCompare" class="panel automation-panel" aria-labelledby="t06PgaTitle">
+      <div class="panel-head automation-heading"><div><p class="automation-eyebrow" data-pga-en="PGA COMPARISON">PGA 对比预试验</p><h2 id="t06PgaTitle" data-pga-en="T06 · Compare all 16 PGA codes">T06 · 16 档 PGA 独立对比</h2></div><span class="automation-badge">1 Vpp · 1 kHz · <span data-pga-en="Internal VRH">内部 VRH</span></span></div>
+      <p class="scope-settings-note automation-intro" data-pga-en="Run every PGA code from 0x0 to 0xF at a fixed differential triangle input of 1 Vpp, 1 kHz. Each code sweeps thresholds 01–FF with pruning. Power fields and the board supply stay unchanged. This comparison is separate from the full campaign below.">固定差分三角波 1 Vpp、1 kHz，依次测试 0x0–0xF 全部 16 档 PGA，每档按剪枝规则扫描 01–FF 阈值。芯片功耗与板卡供电保持当前设置，独立于下方大自动测试。</p>
+      <div class="automation-config-grid">
+        <section class="automation-card" aria-labelledby="t06PgaRulesTitle">
+          <h3 id="t06PgaRulesTitle" data-pga-en="Input-referred pruning">按输入折算阈值剪枝</h3>
+          <p class="scope-settings-note" data-pga-en="Input-referred threshold = nominal threshold ÷ PGA. Skip higher codes only when that value exceeds 1 Vpp; equality is retained. For example, 64 mV ÷ 0.25 = 256 mV, still below this input. At 0.25×, keep 248 mV (0x1F), then skip 256 mV (0x20) and above because 256 mV ÷ 0.25 = 1.024 V.">输入折算阈值＝设定阈值 ÷ PGA，超过输入的 1 Vpp 才跳过更高码值，恰好相等仍测。例如 64 mV ÷ 0.25＝256 mV，当前输入足够；0.25× 时测至 248 mV（0x1F），256 mV（0x20）折算为 1.024 V，之后不再测。</p>
+          <p class="scope-settings-note" data-pga-en="Keep the five consecutive successful captures with zero UP and zero DOWN crossings, then prune the remaining tail. Transfer and analysis errors do not count as empty captures. The 4.78 V estimated-peak rule is retained; all 16 PGA codes pass it at 1 Vpp.">连续五档成功采集均无 UP、DOWN 事件时，保留这五档并剪掉余下高码；传输或计算报错不算无脉冲。保留 4.78 V 峰值估算剪枝，此输入下 16 档均不会触发整组跳过。</p>
+          <p class="scope-settings-note" data-pga-en="Use the oscilloscope settings above: reset all four probes to ×10 before each PGA condition; save two cycles, targeting 100,000 real points per channel by default. RAW CSV, screenshot and threshold assessment remain separate.">共用上方示波器配置：每组重设四路 ×10，每档保存两周期，默认目标十万真实点／通道。原始 CSV、截图与阈值计算结果分别保存。</p>
+        </section>
+        <section class="automation-card" aria-labelledby="t06PgaPairsTitle">
+          <h3 id="t06PgaPairsTitle" data-pga-en="Compare normal and low-noise modes at matched gain">普通／低噪声需按相同增益比较</h3>
+          <div class="scope-settings-table-wrap"><table class="scope-settings-table"><thead><tr><th data-pga-en="Nominal gain">标称增益</th><th data-pga-en="Normal code">普通码</th><th data-pga-en="Low-noise code">低噪声码</th></tr></thead><tbody><tr><td>0.5×</td><td>0x0</td><td>0xB</td></tr><tr><td>0.667×</td><td>0x1</td><td>0xC</td></tr><tr><td>1×</td><td>0x3</td><td>0xD</td></tr><tr><td>1.333×</td><td>0x4</td><td>0xE</td></tr><tr><td>2×</td><td>0x5</td><td>0xF</td></tr></tbody></table></div>
+          <p class="scope-settings-note" data-pga-en="After completion or pause, analysis/ contains per-threshold results and comparisons on common eligible codes for these five matched-gain pairs: input-referred error, event-step spread and UP/DOWN difference. A single 1 kHz run supports initial screening.">完成或暂停后，analysis/ 单独保存逐阈值汇总，以及这五对在共同合格码值上的输入折算误差、事件步幅离散和 UP／DOWN 差异。单次 1 kHz 测试用于初筛。</p>
+        </section>
+      </div>
+      <div class="automation-run-area">
+        <p id="t06PgaSummary" class="scope-settings-status idle" role="status" aria-live="polite"></p>
+        <div class="button-row"><button id="t06PgaCreate" type="button" data-pga-en="Save new PGA comparison queue (no acquisition)" disabled>保存新 PGA 对比队列（不采集）</button><button id="t06PgaLoad" type="button" data-pga-en="Load last interrupted PGA comparison">加载上次 PGA 对比队列</button></div>
+        <label class="pga-comparison-ready"><input id="t06PgaReady" type="checkbox"><span data-pga-en="Internal-reference fixture and fixed power/supply settings are ready">内部参考夹具及固定功耗／供电已准备好</span></label>
+        <div class="button-row"><button id="t06PgaStart" type="button" class="primary" data-pga-en="Start / resume PGA comparison" disabled>开始／继续 PGA 对比</button><button id="t06PgaStop" type="button" data-pga-en="Pause after the current threshold" disabled>当前阈值后暂停</button></div>
+        <p id="t06PgaStatus" class="scope-settings-status idle" role="status" aria-live="polite"></p>
+        <p id="t06PgaCaptureStatus" class="scope-settings-note" role="status" aria-live="polite" hidden></p>
+        <div class="button-row"><button id="t06PgaReport" type="button" data-pga-en="Update comparison report from saved data" disabled>更新已保存数据的对比汇总</button></div>
+        <p id="t06PgaReportStatus" class="scope-settings-status idle" role="status" aria-live="polite" hidden></p>
+      </div>
+      <details class="automation-details pga-comparison-queue"><summary data-pga-en="All 16 PGA codes and pruned threshold ranges">16 档 PGA 与剪枝后阈值范围</summary><div class="scope-settings-table-wrap"><table class="scope-settings-table"><thead><tr><th>PGA</th><th data-pga-en="Mode">模式</th><th data-pga-en="Gain">增益</th><th data-pga-en="Static threshold range">静态阈值范围</th><th data-pga-en="Status">状态</th></tr></thead><tbody id="t06PgaJobs"></tbody></table></div></details>
+    </section>
+
+    <section id="t06Batch" class="panel automation-panel" aria-labelledby="t06BatchTitle">
+      <div class="panel-head automation-heading"><div><p class="automation-eyebrow" data-batch-en="BATCH CAMPAIGN">大自动测试</p><h2 id="t06BatchTitle" data-batch-en="T06 · Batch acquisition queue">T06 · 批量数据采集队列</h2></div><span class="automation-badge" data-batch-en="Configure → Save queue → Start">配置 → 保存队列 → 启动</span></div>
+      <p class="scope-settings-note automation-intro" data-batch-en="All eight normal PGA codes 0x0–0x7 are selected by default. Save the queue, confirm reference readiness, then start. The internal-reference plan has 48 base + 30 supply/power conditions. Threshold sweeps use 0x01–0xFF; threshold code 0x00 is excluded. Nothing starts automatically.">已默认选好普通模式 0x0–0x7 全部 8 档，保存队列并确认参考接线后即可开始。内部参考方案为 48 组基础＋30 组电源／功耗测试；阈值仅扫 01–FF，不含阈值码 00，不会自动启动。</p>
+      <ol class="automation-flow" aria-label="Test stages">
+        <li><span class="automation-step-number">1</span><div><strong data-batch-en="Waveform / PGA">波形／PGA</strong><span data-batch-en="6 inputs × 8 codes · internal VRH by default">6 种输入 × 8 档 · 默认内部 VRH</span></div></li>
+        <li><span class="automation-step-number">2</span><div><strong data-batch-en="Supply · 6 conditions">板卡电源 · 6 组</strong><span data-batch-en="3 / 5 / 5.5 V × 2 inputs">3／5／5.5 V × 2 种输入</span></div></li>
+        <li><span class="automation-step-number">3</span><div><strong data-batch-en="Single power field · 20 conditions">单项功耗 · 20 组</strong><span data-batch-en="5 fields × 50 / 100 / 150 / 200%">5 项 × 50／100／150／200%</span></div></li>
+        <li><span class="automation-step-number">4</span><div><strong data-batch-en="All power fields · 4 conditions">整体功耗 · 4 组</strong><span data-batch-en="All five fields change together">五项一起变换四档</span></div></li>
+      </ol>
+      <div class="automation-config-grid automation-batch-grid">
+      <section class="automation-card" aria-labelledby="t06BatchPgaTitle">
+        <h3 id="t06BatchPgaTitle" data-batch-en="1 · PGA codes (eight normal codes by default)">1 · PGA 编码（默认普通 8 档）</h3>
+      <div class="automation-waveforms"><div><strong>1 Vpp</strong><span>1 kHz · 10 kHz · 100 kHz</span></div><div><strong>4 Vpp</strong><span>250 Hz · 2.5 kHz · 25 kHz</span></div></div>
+      <p class="scope-settings-note" data-batch-en="Default normal group: 0x0–0x7, with gains 0.5×, 2/3×, 0.8×, 1×, 4/3×, 2×, 8/3× and 4×. New queue configuration restores this group. Exactly eight codes are required if you change the selection.">默认普通组 0x0–0x7，增益依次为 0.5×、2/3×、0.8×、1×、4/3×、2×、8/3×、4×。新建配置会恢复这一组；手动修改时仍须正好选择 8 档。</p>
+      <div id="t06BatchGains" class="scope-capture-fields"></div>
+      <div class="button-row"><button id="t06BatchNormal" type="button" data-batch-en="Select normal group 0x0–0x7">选普通组 0x0–0x7</button><button id="t06BatchLowNoise" type="button" data-batch-en="Select low-noise group 0x8–0xF">选低噪声组 0x8–0xF</button><button id="t06BatchClear" type="button" data-batch-en="Clear PGA selection">清空 PGA 选择</button></div>
+      <div class="scope-capture-fields"><label><span data-batch-en="Base waveform/PGA reference groups">波形／PGA 阶段参考组</span><select id="t06BatchBaseVrh"><option value="internal" data-batch-en="Internal only · 48 planned conditions">仅内部参考 · 计划 48 组</option><option value="both" data-batch-en="Internal and external · 96 planned conditions">内外参考 · 计划 96 组</option><option value="external" data-batch-en="External only · 48 planned conditions">仅外部参考 · 计划 48 组</option></select></label></div>
+      </section>
+      <section class="scope-settings automation-card" aria-labelledby="t06CampaignTitle">
+        <div class="scope-settings-heading"><h3 id="t06CampaignTitle" data-batch-en="2 · Appended supply and power stages">2 · 后续电源与功耗</h3></div>
+        <div class="scope-capture-fields automation-stage-toggles">
+          <label><input id="t06CampaignSupply" type="checkbox" checked><span data-batch-en="Append supply scan: 3 / 5 / 5.5 V × 1 Vpp 10 kHz and 4 Vpp 2.5 kHz (6 conditions)">追加电源扫描：3／5／5.5 V × 1 Vpp 10 kHz、4 Vpp 2.5 kHz（6 组）</span></label>
+          <label><input id="t06CampaignPower" type="checkbox" checked><span data-batch-en="Append power scan: five fields individually × four levels, then all five together (24 conditions)">追加功耗扫描：五项单独四档，再五项一起四档（24 组）</span></label>
+        </div>
+        <p class="scope-settings-note" data-batch-en="Power stages use 4 Vpp at 2.5 kHz only. Sweep 50%, 100%, 150%, 200%; during a single-field sweep the other four stay at 100%. Appended stages keep the PGA/VRH below fixed. Base waveform/PGA stages retain their original power and supply settings.">功耗阶段只用 4 Vpp、2.5 kHz。每项扫描 50%、100%、150%、200%；单项扫描时其余四项固定 100%。后续阶段固定使用下方 PGA／VRH；前面的波形／PGA 阶段仍保持原功耗和电源设置。</p>
+        <div class="scope-capture-fields">
+          <label><span data-batch-en="Appended-stage PGA">后续阶段 PGA</span><select id="t06CampaignPga"></select></label>
+          <label><span data-batch-en="Appended-stage VRH">后续阶段 VRH</span><select id="t06CampaignVrh"><option value="0" data-batch-en="Internal reference">内部参考</option><option value="2" data-batch-en="External reference">外部参考</option></select></label>
+          <label><span data-batch-en="Current supply-panel IP">沿用电源面板 IP</span><input id="t06CampaignSupplyIp" type="text" disabled></label>
+          <label><span data-batch-en="Current supply-panel channel">沿用电源面板当前通道</span><select id="t06CampaignSupplyChannel" disabled><option value="1">CH1</option><option value="2">CH2</option></select></label>
+          <label hidden><span data-batch-en="Board supply input">板卡总电源输入</span><select id="t06CampaignSupplyRail" disabled><option value="board-input" data-batch-en="Board supply input">板卡总电源输入</option></select></label>
+        </div>
+        <input id="t06CampaignSupplyConfirmed" type="checkbox" checked hidden><p class="scope-settings-note" data-batch-en="Use the already connected channel selected in the supply panel for the confirmed board input. Only its voltage changes; current limit and other outputs are retained.">按已确认的板卡总输入接线，沿用电源面板当前通道。只改这一路电压，限流和其他输出保持。</p>
+        <p id="t06CampaignSummary" class="scope-settings-note"></p>
+
+      </section>
+      </div>
+      <details class="automation-details" id="t06BatchRulesDetails"><summary data-batch-en="Pruning rules and stage limits">剪枝规则与阶段限制</summary><div class="automation-details-body">
+      <div class="scope-capture-fields">
+        <label><span data-batch-en="Peak-voltage pruning rule">峰值电压剪枝规则</span><select id="t06BatchVoltageFormula"><option value="biased-differential" data-batch-en="2.7 V + Vpp/2 × PGA (fixed output bias)">2.7 V＋Vpp/2 × PGA（固定输出偏置）</option><option value="user-common-mode-times-gain" data-batch-en="(Vpp/2 + 2.7 V) × PGA (custom rule)">（Vpp/2＋2.7 V）× PGA（自定义规则）</option></select></label>
+        <label><span data-batch-en="Threshold-limit pruning rule">阈值上限剪枝规则</span><select id="t06BatchThresholdFormula"><option value="input-times-gain" data-batch-en="Vpp × PGA (nominal DAC threshold)">Vpp × PGA（DAC 标称阈值）</option><option value="input-divided-by-gain" data-batch-en="Vpp / PGA (custom rule)">Vpp ÷ PGA（自定义规则）</option></select></label>
+      </div>
+      <p class="scope-settings-note" data-batch-en="Pruning uses the selected explicit formulas, recorded with every batch. Skip a whole condition when its rule peak exceeds 4.78 V. Stop higher threshold codes when their nominal threshold exceeds the rule limit, or after five consecutive successful captures have zero UP and zero DOWN events. Acquisition or analysis errors do not count as zero pulses; skipped codes are not measurements. The peak formula is a test rule, not a calibrated internal voltage measurement.">剪枝使用所选公式并随队列保存：规则峰值超过 4.78 V 则整组跳过；阈值超过规则上限，或连续五个成功采集的档位均无 UP、DOWN 事件，则跳过更高码值。采集或计算报错不算无脉冲；跳过码不算实测。峰值公式是测试规则，不是内部电压的校准测量。</p>
+      <p class="scope-settings-note" data-batch-en="Default formulas assume the output bias stays at 2.7 V and the register stores a DAC-side nominal threshold. The custom formulas reproduce the requested common-mode multiplication and division by gain. Both choices are recorded; verify the analog-stage interpretation before treating a skipped condition as a device limit.">默认公式按输出偏置固定为 2.7 V、寄存器表示 DAC 端标称阈值处理。自定义规则保留“共模一起放大”和“除以 PGA”的写法。所选公式都会记录；跳过结果不能直接认定为器件极限，需结合模拟级实际定义确认。</p>
+      <p class="scope-settings-note" data-batch-en="Each phase has a saved write policy: base waveform/PGA jobs retain power and supply settings; supply jobs change only the declared supply voltage; power jobs change only their planned power fields. Unrelated chip bits and current limits stay fixed. Scope settings use the T06 settings above; all probes reset to ×10 at each condition.">各阶段保存独立写入规则：波形／PGA 阶段不改功耗或电源；电源阶段只改声明通道的电压；功耗阶段只改计划中的功耗位域。芯片其他位和电源限流保持。示波器采用上方 T06 设置，每组重新设四路 ×10。</p>
+        <p class="scope-settings-note" data-batch-en="The supply current limit is read and retained. Before the power stage, restore the initial supply voltage; no arbitrary baseline voltage is assumed. Voltage, current limit, output state and power-register readbacks are saved with their stage. Supply testing at 3 V is diagnostic; absence of pulses is recorded and is not reported as normal operation.">电流限制回读后保持。功耗阶段前恢复本轮初始电源电压，不自行假定基线电压。按阶段记录电压、限流、输出状态和功耗回读。3 V 电源点属于诊断测试；没有脉冲会保留记录，不当作正常工作通过。</p>
+      <p class="scope-settings-note" data-batch-en="After the full default campaign, the supply is back at its initial voltage and the five power fields remain at the final 200% level. The generator keeps outputting and the scope keeps running. Pause or failure preserves the instrument state reached at that point for inspection.">默认完整流程结束时，供电已恢复初始电压，五项功耗保留在最后的 200%，发生器继续输出，示波器保持运行。暂停或故障时保留当时状态，便于检查。</p>
+      </div></details>
+      <div class="automation-run-area">
+      <h3 data-batch-en="3 · Save and run">3 · 保存与执行</h3>
+      <p id="t06BatchSummary" class="scope-settings-status idle" role="status" aria-live="polite"></p>
+      <p class="scope-settings-note" data-batch-en="New saves use one campaign folder with numbered group folders directly inside: a 78-condition plan gets groups 001–078. Names show the date/time, PGA code and nominal gain, input, reference and threshold range. Skipped groups retain their reason. Each group contains its threshold RAW data; the whole campaign shares one lossless archive.">新保存方式：一轮大测试一个文件夹，里面直接放第001组至第078组等组目录。组名写明日期时间、PGA码与标称倍数、输入、参考和阈值范围；跳过组保留原因。每组包含自己的各档原始数据，整轮对应一个无损压缩包。</p>
+      <p class="scope-settings-note" data-batch-en="After every 5 completed conditions, disable the selected generator output and pause the whole queue for 2 minutes. Whole-condition skips do not count. Resume afterward; no extra rest after the final condition. Single-run and independent PGA comparison tests are unchanged.">每完成 5 组条件，关闭所选发生器输出，整个队列休息 2 分钟后继续。整组跳过不计数，最后一组后不额外休息；单组测试和独立 PGA 对比不受影响。</p>
+      <div class="button-row"><button id="t06BatchCreate" type="button" data-batch-en="Save batch queue (no acquisition)" disabled>保存批量队列（不采集）</button><button id="t06BatchLoad" type="button" data-batch-en="Load last interrupted batch">加载上次未完成队列</button><button id="t06BatchNew" type="button" data-batch-en="Return to new configuration">返回新队列配置</button></div>
+      <p id="t06BatchReferenceNote" class="scope-settings-note"></p>
+      <div class="scope-capture-fields automation-ready-fields"><label><input id="t06BatchReferenceReady" type="checkbox"><span data-batch-en="Reference fixture is ready for the next group">下一参考组接线已准备好</span></label><label><span data-batch-en="Actual external VRH voltage (V)">实际外部 VRH 电压（V）</span><input id="t06BatchExternalVolts" type="number" min="0" step="any" inputmode="decimal"></label></div>
+      <div class="button-row"><button id="t06BatchStart" type="button" class="primary" data-batch-en="Start / resume this reference group" disabled>开始／继续本参考组</button><button id="t06BatchStop" type="button" data-batch-en="Pause after the current threshold" disabled>当前阈值后暂停队列</button></div>
+      <p id="t06BatchStatus" class="scope-settings-status idle" role="status" aria-live="polite"></p>
+      <p id="t06BatchCaptureProgress" class="scope-settings-status idle" role="status" aria-live="polite" hidden></p>
+      <p id="t06BatchCaptureStatus" class="scope-settings-note" role="status" aria-live="polite" hidden></p>
+      <div id="t06BatchLastCapture" class="scope-settings-status idle" role="status" aria-live="polite" hidden><div id="t06BatchAssessment"></div><div id="t06BatchSampling"></div></div>
+      </div>
+      <details class="automation-details automation-queue"><summary data-batch-en="Condition queue">条件队列</summary><div class="scope-settings-table-wrap"><table class="scope-settings-table"><thead><tr><th>#</th><th data-batch-en="Input">输入</th><th>PGA</th><th>VRH</th><th data-batch-en="Status">状态</th></tr></thead><tbody id="t06BatchJobs"></tbody></table></div></details>
     </section>
 
     <section id="scopeAnalogMonitor" class="panel scope-analog-monitor" aria-labelledby="scopeAnalogTitle">
@@ -436,7 +646,7 @@
                   <option value="14">0xE：1.333x（低噪声档）</option><option value="15">0xF：2x（低噪声档）</option>
                 </select>
               </label>
-              <label>阈值电压 VTH（mV，bits 15:8）<input data-channel-id="VthMv" type="number" min="8" max="2048" step="8" value="8"></label>
+              <label>阈值电压 VTH（mV，bits 15:8）<input data-channel-id="VthMv" type="number" min="8" max="2040" step="8" value="8"></label>
               <label>特征模式（FEAT_SEL，bit 0）
                 <select data-channel-id="FeatSel"><option value="0" selected>脉冲时间戳</option><option value="1">窗口内周期均值</option></select>
               </label>
@@ -932,6 +1142,9 @@
     </section>
   </main>
 
-  <script src="./app.js?v=20261119-ch1-pga-capture"></script>
+  <script src="./app.js?v=20261201-e-raw-d-archive"></script>
+  <script src="./t06_baseline.js?v=20261201-e-raw-d-archive"></script>
+  <script src="./t06_batch.js?v=20261201-e-raw-d-archive"></script>
+  <script src="./t06_pga_compare.js?v=20261201-e-raw-d-archive"></script>
 </body>
 </html>

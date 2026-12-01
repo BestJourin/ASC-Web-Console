@@ -1,0 +1,13 @@
+{
+  "layoutVersion": 1,
+  "sourceRoot": "E:\\runs",
+  "archiveRoot": "D:\\ASC-Web-Console\\runs",
+  "volumeSerialNumber": "3C3F4F7C",
+  "archiveCodec": "tar.zst",
+  "archiveLevel": 9,
+  "archiveTrigger": "after-complete",
+  "requireScreenshot": false,
+  "verification": "SHA-256 per file, full decompression before publish",
+  "storageChangedAt": "2026-12-01",
+  "storageChangeReason": "Future source captures on E; archive each fully completed automation together on D. Paused or failed rounds retain RAW without automatic compression. Existing directories remain unchanged."
+}

@@ -1,7 +1,7 @@
 'use strict';
 
-const WEB_CONSOLE_BUILD = '20261119-ch1-pga-capture';
-const DEFAULT_SCOPE_CAPTURE_FOLDER = 'D:\\ASC-Web-Console\\runs';
+const WEB_CONSOLE_BUILD = '20261201-e-raw-d-archive';
+const DEFAULT_SCOPE_CAPTURE_FOLDER = 'E:\\runs（原始数据）；D:\\ASC-Web-Console\\runs（整轮完成后无损归档）';
 
 const UUIDS = {
   ascService: '41534300-7a6d-4ef9-9c6b-5c5940000001',
@@ -122,8 +122,9 @@ const CHANNEL_REGISTERS = Object.freeze(Array.from({ length: CHANNEL_COUNT }, (_
 
 const CHANNEL_VTH = Object.freeze({
   minimumMillivolts: 8,
-  maximumMillivolts: 2048,
+  maximumMillivolts: 2040,
   stepMillivolts: 8,
+  encoding: 'code-times-8mv-v2',
 });
 const ANALOG_MONITOR_REGISTERS = Object.freeze([
   { name: 'GLB_CTRL0', addr: 0x00, mask: 0xe000 }, // TOUT_SEL [15:13]
@@ -242,7 +243,7 @@ const state = {
     running: false,
     currentStep: null,
   },
-  supply: { busy: false, status: null, output: null },
+  supply: { busy: false, status: null, output: null, measurement: null },
   scope: {
     source: 'video',
     connectionWanted: false,
@@ -367,7 +368,7 @@ const LANGUAGE_TEXT_EN = Object.freeze({
   '写入并回读校验': 'Write and verify readback', '清空结果': 'Clear results',
   '控件只覆盖 CH0 的可写位：CH0_CTRL[0x0E]、CH0_FEAT[0x10]、CH0_AVG_WORKWIN[0x12]、CH0_AVG_WAITWIN[0x14]。 页面实时计算位域值，并使用掩码更新保留位不变。': 'Controls cover only CH0 writable bits: CH0_CTRL[0x0E], CH0_FEAT[0x10], CH0_AVG_WORKWIN[0x12], and CH0_AVG_WAITWIN[0x14]. Values are calculated live and masked updates preserve reserved bits.',
   '阈值电压 VTH（mV，bits 15:8）': 'VTH threshold voltage (mV, bits 15:8)',
-  '仅支持 8 mV 整数档；页面会自动换算 VTH 原始码': 'Only 8 mV steps are supported; the page calculates the VTH register code automatically.',
+  '仅支持 8 mV 整数档；页面会自动换算 VTH 原始码': '8–2040 mV in 8 mV steps; 0x01 = 8 mV and 0xFF = 2040 mV.',
   '特征模式（FEAT_SEL，bit 0）': 'Feature mode (FEAT_SEL, bit 0)', '脉冲时间戳': 'Pulse timestamp',
   '窗口内周期均值': 'In-window periodic average', '均值触发（AVG_TRG_EN，bit 1）': 'Average trigger (AVG_TRG_EN, bit 1)',
   '均值触发边沿（AVG_TRG_HA，bits 3:2）': 'Average trigger edge (AVG_TRG_HA, bits 3:2)',
@@ -501,11 +502,11 @@ const LANGUAGE_TEXT_EN = Object.freeze({
   '信号发生器 RIGOL DG4102': 'RIGOL DG4102 Signal Generator',
   '直流电源 SIGLENT SPD3303X': 'SIGLENT SPD3303X DC Power Supply',
   '展开控制': 'Controls',
-  '设置供给被测设备的电压与最大电流，并控制所选通道的输出。': 'Set voltage and maximum current, and control the selected channel output.',
+  '设置供给被测设备的电压与最大电流，并控制所选通道的输出。': 'Set voltage/current-limit setpoints, read actual output voltage/current, and control the selected channel.',
   '电源 IP': 'Power supply IP', '请输入仪器 IP': 'Enter instrument IP',
-  '电源通道': 'Power channel', '设定电压（V）': 'Voltage (V)', '最大电流（A）': 'Maximum current (A)',
+  '电源通道': 'Power channel', '电压设定值（V）': 'Voltage setpoint (V)', '限流设定值（A）': 'Current-limit setpoint (A)',
   '先读取或输入': 'Read or enter a value', '应用电压与最大电流': 'Apply voltage and current limit',
-  '填写电源 IP，选择通道后设置电压与最大电流。': 'Enter the supply IP, select a channel, and set voltage and maximum current.',
+  '读取会分别显示电压／限流设定值与电源端实际输出电压／电流。': 'Read shows voltage/current-limit setpoints separately from actual supply-terminal output voltage/current.',
   '开启当前通道输出': 'Enable selected channel output', '关闭当前通道输出': 'Disable selected channel output',
   '输出状态尚未读取。': 'Output state has not been read.',
   '共用现有数据桥。应用参数保持输出开关状态；开启或关闭输出仅操作所选通道，使用仪器中已生效的参数。修改参数后请先应用。请使用独立模式并关闭该通道定时器。':
@@ -516,7 +517,7 @@ const LANGUAGE_TEXT_EN = Object.freeze({
   '三角波': 'Triangle', '正弦波': 'Sine', '方波': 'Square', '脉冲': 'Pulse',
   '幅值（Vpp）': 'Amplitude (Vpp)', '频率（Hz）': 'Frequency (Hz)', '输出负载': 'Output load',
   '高阻（High-Z）': 'High-Z', '应用并打开输出': 'Apply and enable output',
-  '读取当前设置': 'Read current settings', '关闭当前通道': 'Disable current channel',
+  '读取设定与实测值': 'Read setpoints and measured output', '关闭当前通道': 'Disable current channel',
   '方波和脉冲默认使用 50% 占空比；三角波使用固定 50% 对称度。该操作不会加入一键自动测试。':
     'Square and pulse use 50% duty by default; triangle uses 50% symmetry. This operation is not part of the one-click workflow.',
   '0x8：0.25x（低噪声档）': '0x8: 0.25x (low-noise)', '0x9：0.333x（低噪声档）': '0x9: 0.333x (low-noise)',
@@ -681,7 +682,7 @@ function textNodeCanBeLocalized(node) {
   const tagName = node.parentElement?.tagName;
   // These fields render their own bilingual status; paths and labels are data
   // and must retain Chinese characters even when the UI language is English.
-  if (node.parentElement?.closest('#scopeCaptureFolder, #scopeCaptureStatus, #scopeChipThresholdStatus, #scopeAcquisitionStatus, #instrumentsOffStatus, #scopeConnectionStatus')) return false;
+  if (node.parentElement?.closest('#scopeCaptureFolder, #scopeCaptureStatus, #scopeChipThresholdStatus, #scopeAcquisitionStatus, #instrumentsOffStatus, #scopeConnectionStatus, #t06Baseline, #t06PgaCompare')) return false;
   return tagName !== 'SCRIPT' && tagName !== 'STYLE' && tagName !== 'PRE';
 }
 
@@ -711,8 +712,8 @@ function localizeAttributes() {
   $('refreshBtn').title = activeLanguage === 'en' ? 'Refresh status' : '刷新状态';
   for (let channel = 0; channel < CHANNEL_COUNT; channel += 1) {
     $(channelElementId(channel, 'VthMv')).title = activeLanguage === 'en'
-      ? 'Only 8 mV steps are supported; the page calculates the VTH register code automatically.'
-      : '仅支持 8 mV 整数档；页面会自动换算 VTH 原始码';
+      ? '8–2040 mV in 8 mV steps; 0x01 = 8 mV and 0xFF = 2040 mV.'
+      : '8–2040 mV，步进 8 mV；0x01 = 8 mV，0xFF = 2040 mV。';
   }
   $('frequencyExternalClockMHz').placeholder = activeLanguage === 'en' ? 'e.g. 50' : '例如 50';
   $('languageLabel').textContent = activeLanguage === 'en' ? 'Language' : '语言';
@@ -825,6 +826,8 @@ function setConnected(connected) {
   syncInstrumentsOffControls();
   syncChipThresholdControls();
   syncScopeCaptureControls();
+  window.t06BatchControls?.syncControls?.();
+  window.t06PgaCompareControls?.syncControls?.();
   if (!connected) setChipThresholdStatus('芯片 BLE 未连接；保存前需连接并回读 CH1 实际阈值。',
     'Chip BLE disconnected; connect and read the actual CH1 threshold before saving.');
 }
@@ -1969,7 +1972,7 @@ function updateScopeCaptureType() {
     state.scope.captureDirectory = null;
     $('scopeCaptureFolder').textContent = scopeSettingsText('默认保存文件夹（数据桥所在电脑）：', 'Default save folder (bridge PC): ') + DEFAULT_SCOPE_CAPTURE_FOLDER;
   }
-  $('scopeCaptureFolderBtn').disabled = ['latency', 'pga'].includes(type) || locked;
+  $('scopeCaptureFolderBtn').disabled = true;
   $('scopeLatencyOptions').hidden = type !== 'latency';
   $('scopePulseVerdict').hidden = type !== 'threshold';
   $('scopeLatencyResult').hidden = type !== 'latency';
@@ -2100,14 +2103,11 @@ function syncScopeAnalogControls() {
 }
 
 async function chooseScopeCaptureDirectory() {
-  if (!window.showDirectoryPicker) throw new Error(scopeSettingsText(
-    '请在桌面 Chrome / Edge 的 HTTPS 或 localhost 页面中使用文件夹保存。',
-    'Folder saving requires desktop Chrome / Edge on HTTPS or localhost.',
-  ));
-  const directory = await window.showDirectoryPicker({ id: 'sivy-threshold-tests', mode: 'readwrite' });
-  state.scope.captureDirectory = directory;
+  state.scope.captureDirectory = null;
   localizeScopeCapture();
-  return directory;
+  setScopeCaptureStatus('原始数据保存到 E:\\runs，整轮采集完成后统一无损压缩到 D:\\ASC-Web-Console\\runs；暂停保留原始数据等待续测。',
+    'Raw data saves to E:\\runs; each fully completed automation is archived losslessly under D:\\ASC-Web-Console\\runs. Paused rounds retain RAW for resume.');
+  return null;
 }
 
 function scopeCaptureNaming(thresholdMillivolts, type = 'threshold') {
@@ -2405,8 +2405,9 @@ async function saveStoppedScopeCapture() {
     }
     if (testType === 'threshold') setChipThresholdStatus(`本次保存回读 CH1 阈值：${naming.threshold} mV。`,
       `CH1 threshold read for this save: ${naming.threshold} mV.`, 'pass');
-    // Use the bridge's runs folder by default; custom browser folders are optional.
-    let directory = state.scope.captureDirectory;
+    // All source measurements use the bridge-managed local data directory.
+    state.scope.captureDirectory = null;
+    let directory = null;
     if (!directory) {
       state.scope.lastPulseAssessment = null;
       $('scopePulseVerdict').textContent = scopeSettingsText('保存完成后点击“判定最新记录”。', 'After saving, click Assess latest run.');
@@ -2414,12 +2415,14 @@ async function saveStoppedScopeCapture() {
       let progressHeader = null;
       const counts = new Map();
       let savedPath = '';
-      setScopeCaptureStatus('正在暂停并保存到默认 runs 文件夹…', 'Stopping and saving to the default runs folder…', 'running');
+      setScopeCaptureStatus('正在暂停并保存到 D 盘源数据文件夹…', 'Stopping and saving to the D: source data folder…', 'running');
       captureStarted = true;
       const response = await sendScopeSettingsCommand({
         type: 'capture-save', protocol: 3, destination: 'bridge', ip, port: DEFAULT_SCOPE_PORT,
         threshold: naming.threshold, trial: naming.trial, build: WEB_CONSOLE_BUILD,
         generator, testType, latencySettings, pgaSettings, chipThresholdMillivolts: thresholdMillivolts ?? null,
+        thresholdEncoding: CHANNEL_VTH.encoding,
+        chipThresholdCode: thresholdMillivolts == null ? null : thresholdMillivolts / CHANNEL_VTH.stepMillivolts,
       }, (message) => {
         savedPath = message.savedPath || savedPath;
         if (message.event === 'capture-start') progressHeader = message.capture;
@@ -2440,7 +2443,8 @@ async function saveStoppedScopeCapture() {
           || !capture.channels.every((channel) => channel.points === capture.memoryDepth)) {
         throw new Error(scopeSettingsText('本地保存未确认完成，请更新并重启数据桥。', 'Local save was not confirmed. Update and restart the bridge.'));
       }
-      const warning = (Array.isArray(capture.warnings) && capture.warnings.length > 0)
+      const archiveError = capture.archive?.state === 'error' ? capture.archive.error || 'Archive request failed' : '';
+      const warning = Boolean(archiveError) || (Array.isArray(capture.warnings) && capture.warnings.length > 0)
         || (testType === 'latency' && capture.latencyAnalysis?.status !== 'measured');
       if (!capture.generator || !['ok', 'error'].includes(capture.generator.status)) {
         throw new Error(scopeSettingsText('记录缺少信号发生器配置，请更新并重启数据桥。', 'The record lacks generator configuration. Update and restart the bridge.'));
@@ -2451,7 +2455,9 @@ async function saveStoppedScopeCapture() {
       if (testType === 'latency') showLatencyAnalysis(capture.latencyAnalysis);
       setScopeAcquisitionStatus('保存结束，示波器已暂停（STOP）。', 'Save finished; scope is stopped (STOP).', 'pass');
       if (typeof capture.baseName === 'string') $('scopeReanalyzeName').value = capture.baseName;
-      const details = warning ? ` ${capture.warnings.join('; ')}` : '';
+      const details = [Array.isArray(capture.warnings) ? capture.warnings.join('; ') : '',
+        archiveError ? scopeSettingsText(`源数据已保存，但本地无损归档待重试：${archiveError}`,
+          `Source data saved; local lossless archive needs retry: ${archiveError}`) : ''].filter(Boolean).join(' ');
       setScopeCaptureStatus(
         `已保存到 ${capture.savedPath}：${capture.channels.length} 个通道完整采集数据（每通道 ${capture.memoryDepth} 点）、测试信息。示波器保持暂停。${details}`,
         `Saved to ${capture.savedPath}: full acquired data for ${capture.channels.length} channels (${capture.memoryDepth} points each), test metadata. Scope remains stopped.${details}`,
@@ -2488,6 +2494,8 @@ async function saveStoppedScopeCapture() {
         type: 'capture-save', protocol: 2, ip, port: DEFAULT_SCOPE_PORT, generator,
         threshold: naming.threshold, trial, build: WEB_CONSOLE_BUILD, testType, latencySettings, pgaSettings,
         chipThresholdMillivolts: thresholdMillivolts ?? null,
+        thresholdEncoding: CHANNEL_VTH.encoding,
+        chipThresholdCode: thresholdMillivolts == null ? null : thresholdMillivolts / CHANNEL_VTH.stepMillivolts,
       }, async (message) => {
         if (message.state === 'capture-start') {
           if (header) throw new Error('Duplicate capture header');
@@ -2551,6 +2559,8 @@ async function saveStoppedScopeCapture() {
       const metadata = {
         schemaVersion: 2, complete: true, threshold: naming.threshold, trial, build: WEB_CONSOLE_BUILD,
         testType, latencySettings, pgaSettings, chipThresholdMillivolts: thresholdMillivolts ?? null,
+        thresholdEncoding: CHANNEL_VTH.encoding,
+        chipThresholdCode: thresholdMillivolts == null ? null : thresholdMillivolts / CHANNEL_VTH.stepMillivolts,
         captureTime: new Date(capture.capturedAt * 1000).toISOString(), savedTime: new Date().toISOString(),
         ...capture,
         files: [...files],
@@ -2625,7 +2635,7 @@ function initializeScopeCapture() {
   $('scopeCaptureDefaultBtn').addEventListener('click', () => {
     if (state.scope.captureBusy) return;
     state.scope.captureDirectory = null;
-    setScopeCaptureStatus('已切回默认 runs 文件夹。', 'Using the default runs folder.');
+    setScopeCaptureStatus('原始数据保存到 E:\\runs；整轮完成后统一压缩到 D:\\ASC-Web-Console\\runs，暂停或失败不自动压缩。', 'Raw data saves to E:\\runs; a lossless campaign archive is created on D: after all groups finish. Paused or failed rounds are not automatically compressed.');
   });
   $('scopeCaptureFolderBtn').addEventListener('click', () => {
     if (state.scope.captureBusy) return;
@@ -3366,7 +3376,7 @@ function setSupplyStatus(zh, en, level = 'idle') {
 
 function syncSupplyControls() {
   for (const control of $('supplyPanel').querySelectorAll('input, select, button')) {
-    control.disabled = state.supply.busy || state.instrumentsOffBusy;
+    control.disabled = state.supply.busy || state.instrumentsOffBusy || Boolean(window.t06BaselineAPI?.batchOwned());
   }
   $('supplyPanel').setAttribute('aria-busy', String(state.supply.busy));
   syncInstrumentsOffControls();
@@ -3383,6 +3393,7 @@ function initializeSupplyControls() {
       $('supplyVoltage').value = '';
       $('supplyCurrent').value = '';
       state.supply.output = null;
+      state.supply.measurement = null;
       setSupplyStatus('填写或读取当前通道的电压与最大电流。', 'Enter or read voltage and maximum current for this channel.');
       try {
         localStorage.setItem(SUPPLY_SETTINGS_STORAGE_KEY, JSON.stringify({ ip: $('supplyIp').value.trim(), channel: $('supplyChannel').value }));
@@ -3390,7 +3401,11 @@ function initializeSupplyControls() {
     });
   }
   for (const id of ['supplyVoltage', 'supplyCurrent']) {
-    $(id).addEventListener('input', () => setSupplyStatus('参数已修改，点击应用写入电源。', 'Values edited. Click Apply to write them to the supply.'));
+    $(id).addEventListener('input', () => {
+      state.supply.measurement = null;
+      setSupplyStatus('设定值已修改，点击应用写入电源；实测读数需重新读取。',
+        'Setpoints edited. Click Apply to write them; read again for a fresh output measurement.');
+    });
   }
   $('supplyReadBtn').addEventListener('click', () => run(() => updateSupply('read')));
   $('supplyApplyBtn').addEventListener('click', () => run(() => updateSupply('apply')));
@@ -3466,6 +3481,24 @@ async function updateSupply(action, enabled) {
       throw new Error(scopeSettingsText('SPD3303X 回读无效，请更新并重启数据桥。', 'Invalid SPD3303X readback. Update and restart the bridge.'));
     }
     state.supply.output = settings.output;
+    let measuredValues = '';
+    if (action === 'read') {
+      const measurement = response.measurement;
+      if (!measurement || measurement.channel !== command.channel ||
+          !Number.isFinite(measurement.measuredVoltageVolts) || measurement.measuredVoltageVolts < 0 || measurement.measuredVoltageVolts > 32 ||
+          !Number.isFinite(measurement.measuredCurrentAmps) || measurement.measuredCurrentAmps < 0 || measurement.measuredCurrentAmps > 3.2 ||
+          measurement.outputEnabled !== settings.output || typeof measurement.measuredAt !== 'string' ||
+          measurement.readbackKind !== 'measured-output') {
+        throw new Error(scopeSettingsText('未收到有效的电源实际输出测量值，请更新并重启数据桥。',
+          'Actual supply output measurement is missing or invalid. Update and restart the bridge.'));
+      }
+      state.supply.measurement = measurement;
+      measuredValues = scopeSettingsText(
+        ` · 实测输出 ${measurement.measuredVoltageVolts.toFixed(3)} V / ${measurement.measuredCurrentAmps.toFixed(3)} A`,
+        ` · Measured output ${measurement.measuredVoltageVolts.toFixed(3)} V / ${measurement.measuredCurrentAmps.toFixed(3)} A`);
+    } else {
+      state.supply.measurement = null;
+    }
     if (action !== 'output') {
       $('supplyVoltage').value = String(settings.voltage);
       $('supplyCurrent').value = String(settings.current);
@@ -3476,15 +3509,16 @@ async function updateSupply(action, enabled) {
     const zh = action === 'output'
       ? `${outputMismatch ? '输出开关未按要求生效，实际' : '已回读确认'} CH${settings.channel} 输出${settings.output ? '开启' : '关闭'}。仪器参数：${values}`
       : response.voltageSkipped ? `最大电流未按要求生效，已停止写入电压。实际设置：${values}`
-      : warning ? `仪器实际值与请求不同，已显示回读值：${values}` : `${action === 'read' ? '已读取' : '已应用并回读'}：${values}`;
+      : warning ? `仪器设定回读与请求不同：${values}${measuredValues}` : `${action === 'read' ? '已读取设定值' : '已应用并回读设定值'}：${values}${measuredValues}`;
     const en = action === 'output'
       ? `${outputMismatch ? 'Output request was not accepted. Actual' : 'Verified'} CH${settings.channel} output: ${settings.output ? 'ON' : 'OFF'}. Instrument setpoints: ${values}`
       : response.voltageSkipped ? `Current limit was not accepted; voltage was not changed. Actual settings: ${values}`
-      : warning ? `Instrument adjusted the request. Actual settings: ${values}` : `${action === 'read' ? 'Read' : 'Applied and verified'}: ${values}`;
+      : warning ? `Instrument setpoint readback differs from the request: ${values}${measuredValues}` : `${action === 'read' ? 'Read setpoints' : 'Applied and verified setpoints'}: ${values}${measuredValues}`;
     setSupplyStatus(zh, en, warning ? 'warn' : 'pass');
-    log(`SPD3303X: ${values}, output ${settings.output ? 'ON' : 'OFF'}`);
+    log(`SPD3303X: setpoints ${values}, output ${settings.output ? 'ON' : 'OFF'}${measuredValues}`);
   } catch (error) {
     state.supply.output = null;
+    state.supply.measurement = null;
     const zh = `电源操作失败：${error.message}` + (action !== 'read' ? ' 写入可能已部分生效，请读取当前设置确认输出状态后再操作。' : '');
     const en = `Supply operation failed: ${error.message}` + (action !== 'read' ? ' A partial write may have taken effect. Read current settings to confirm output state before retrying.' : '');
     setSupplyStatus(zh, en, 'fail');
@@ -3500,6 +3534,7 @@ function syncInstrumentsOffControls() {
   button.disabled = Boolean(state.instrumentsOffBusy || state.scope.settingsBusy || state.scope.captureBusy || state.scope.thresholdBusy
     || state.supply.busy || state.autoTest.running || $('generatorStatus').classList.contains('running'));
   button.setAttribute('aria-busy', String(Boolean(state.instrumentsOffBusy)));
+  window.t06BaselineControls?.syncControls();
 }
 
 function localizeInstrumentsOff() {
@@ -4292,11 +4327,11 @@ function channelVthCodeFromMillivolts(channel) {
       || millivolts % stepMillivolts !== 0) {
     throw new Error(`${id} 必须是 ${minimumMillivolts} 到 ${maximumMillivolts} mV 之间、步进 ${stepMillivolts} mV 的整数`);
   }
-  return (millivolts / stepMillivolts) - 1;
+  return millivolts / stepMillivolts;
 }
 
 function channelVthMillivoltsFromCode(code) {
-  return (code + 1) * CHANNEL_VTH.stepMillivolts;
+  return code * CHANNEL_VTH.stepMillivolts;
 }
 
 function syncChipThresholdControls() {
@@ -4315,7 +4350,7 @@ function setChipThresholdStatus(zh, en, level = 'idle') {
   node.className = `scope-settings-status ${level}`;
 }
 
-async function readChipCh1Threshold() {
+async function readChipCh1ThresholdCode() {
   if (!state.server?.connected || !state.chars.regReq) {
     throw new Error(scopeSettingsText('请先连接芯片 BLE，才能回读 CH1 阈值。', 'Connect the chip over BLE before reading its CH1 threshold.'));
   }
@@ -4325,16 +4360,20 @@ async function readChipCh1Threshold() {
   if (response.status !== REG.OK || !Number.isInteger(response.value) || response.value < 0 || response.value > 0xffff) {
     throw new Error(scopeSettingsText('芯片 CH1_CTRL 回读失败：', 'Chip CH1_CTRL read failed: ') + regStatusName(response.status));
   }
-  const millivolts = channelVthMillivoltsFromCode((response.value >> 8) & 0xff);
+  const code = (response.value >> 8) & 0xff;
+  const millivolts = channelVthMillivoltsFromCode(code);
   $('ch1VthMv').value = String(millivolts);
   renderChannelRegisterPlan(1);
-  return millivolts;
+  return code;
 }
 
-async function writeChipCh1Threshold(millivolts) {
-  const code = millivolts / CHANNEL_VTH.stepMillivolts - 1;
+async function readChipCh1Threshold() {
+  return channelVthMillivoltsFromCode(await readChipCh1ThresholdCode());
+}
+
+async function writeChipCh1ThresholdCode(code) {
   if (!Number.isInteger(code) || code < 0 || code > 0xff) {
-    throw new Error(scopeSettingsText('CH1 阈值必须是 8–2048 mV，且为 8 mV 的整数档。', 'CH1 threshold must be 8–2048 mV in 8 mV steps.'));
+    throw new Error(scopeSettingsText('CH1 阈值原始码必须是 0–255 的整数。', 'CH1 threshold code must be an integer from 0 to 255.'));
   }
   // Only update VTH[15:8]; never write CH_EN, PGA or the other CH1 registers.
   const response = await sendRegReq({
@@ -4344,19 +4383,27 @@ async function writeChipCh1Threshold(millivolts) {
   if (response.status !== REG.OK) {
     throw new Error(scopeSettingsText('CH1 阈值写入失败：', 'CH1 threshold write failed: ') + regStatusName(response.status));
   }
-  const actual = await readChipCh1Threshold();
-  if (actual !== millivolts) {
-    throw new Error(scopeSettingsText(`写入后回读 ${actual} mV，与目标 ${millivolts} mV 不符。`,
-      `Read back ${actual} mV after writing, expected ${millivolts} mV.`));
+  const actual = await readChipCh1ThresholdCode();
+  if (actual !== code) {
+    throw new Error(scopeSettingsText(`写入后回读阈值码 ${hex(actual, 2)}，与目标 ${hex(code, 2)} 不符。`,
+      `Read back threshold code ${hex(actual, 2)}, expected ${hex(code, 2)}.`));
   }
   return actual;
+}
+
+async function writeChipCh1Threshold(millivolts) {
+  const code = millivolts / CHANNEL_VTH.stepMillivolts;
+  if (!Number.isInteger(code) || code < 1 || code > 0xff) {
+    throw new Error(scopeSettingsText('CH1 阈值必须是 8–2040 mV，且为 8 mV 的整数档。', 'CH1 threshold must be 8–2040 mV in 8 mV steps.'));
+  }
+  return channelVthMillivoltsFromCode(await writeChipCh1ThresholdCode(code));
 }
 
 async function operateChipCh1Threshold(action) {
   if (state.scope.thresholdBusy || state.scope.captureBusy || state.scope.settingsBusy || state.autoTest.running || state.instrumentsOffBusy) return;
   try {
     // Capture the manually entered value before the fresh readback updates the input.
-    const requested = action === 'apply' ? (channelVthCodeFromMillivolts(1) + 1) * CHANNEL_VTH.stepMillivolts : null;
+    const requested = action === 'apply' ? channelVthMillivoltsFromCode(channelVthCodeFromMillivolts(1)) : null;
     state.scope.thresholdBusy = true;
     syncScopeSettingsControls();
     syncAutomationControls();
@@ -4365,12 +4412,17 @@ async function operateChipCh1Threshold(action) {
     await maybePowerOnForChannel(1);
     const current = await readChipCh1Threshold();
     if (action === 'read') {
+      if (current === 0) {
+        setChipThresholdStatus('CH1 阈值原始码为 0x00；新版零码的硬件行为待确认，请设置 8–2040 mV 后测试。',
+          'CH1 raw threshold code is 0x00; revised zero-code hardware behavior is unconfirmed. Set 8–2040 mV before testing.', 'warn');
+        return;
+      }
       setChipThresholdStatus(`芯片 CH1 实际阈值：${current} mV。`, `Actual chip CH1 threshold: ${current} mV.`, 'pass');
       return;
     }
     const target = action === 'next' ? current + CHANNEL_VTH.stepMillivolts : requested;
     if (target > CHANNEL_VTH.maximumMillivolts) {
-      throw new Error(scopeSettingsText('当前已是 2048 mV，不能再增加 8 mV。', 'Already at 2048 mV; cannot increase by 8 mV.'));
+      throw new Error(scopeSettingsText('当前已是 2040 mV，不能再增加 8 mV。', 'Already at 2040 mV; cannot increase by 8 mV.'));
     }
     setChipThresholdStatus(`正在写入 ${target} mV 并回读…`, `Writing and verifying ${target} mV…`, 'running');
     const actual = await writeChipCh1Threshold(target);
@@ -6498,12 +6550,24 @@ function bindUi() {
   localizeDocumentText();
 }
 
+let activeConsoleActions = 0;
+
 async function run(task) {
   if (state.instrumentsOffBusy) return;
+  if (window.t06BaselineControls?.running() || window.t06BaselineAPI?.batchOwned()
+    || window.t06BatchControls?.running?.() || window.t06PgaCompareControls?.running?.()) {
+    log(scopeSettingsText('T06 自动化正在运行，请暂停后操作。', 'T06 automation is running. Pause it before using manual actions.'));
+    return;
+  }
+  activeConsoleActions += 1;
+  window.t06BaselineControls?.syncControls();
   try {
     await task();
   } catch (error) {
     log(`错误：${webBluetoothHint(error)}`);
+  } finally {
+    activeConsoleActions -= 1;
+    window.t06BaselineControls?.syncControls();
   }
 }
 

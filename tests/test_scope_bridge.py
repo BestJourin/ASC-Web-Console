@@ -139,6 +139,70 @@ class ScopeSettingsTests(unittest.TestCase):
         self.assertEqual(commands, [':TIMebase:MAIN:SCALe 2e-06', '*OPC?', ':TIMebase:MAIN:SCALe?'])
         self.assertEqual(result['settings'], {'timebaseSeconds': 2e-6, 'channels': []})
 
+    def test_ch1_probe_writes_only_ch1_then_verifies_on_new_connection(self):
+        identity = b'RIGOL TECHNOLOGIES,MHO5054,SIM,1.0\n'
+        for requested, actual in ((1, 1), (10, 10), (10, 1)):
+            with self.subTest(requested=requested, actual=actual):
+                writer = ScpiConnection(identity)
+                reader = ScpiConnection(identity + f'{actual}\n'.encode())
+                with (patch('scope_bridge.socket.create_connection', side_effect=[writer, reader]),
+                      patch.object(writer, 'shutdown', create=True), patch('scope_bridge.time.sleep')):
+                    result = RigolScope('127.0.0.1', 5025).configure({'type': 'ch1-probe', 'probeRatio': requested})
+                self.assertEqual(writer.commands, ['*IDN?', f':CHANnel1:PROBe {requested}'])
+                self.assertEqual(reader.commands, ['*IDN?', ':CHANnel1:PROBe?'])
+                self.assertEqual(result['settings'], {'channel': 1, 'probeRatio': actual})
+                self.assertEqual(bool(result['mismatches']), requested != actual)
+
+    def test_scope_write_readback_retries_without_replaying_the_write(self):
+        identity = b'RIGOL TECHNOLOGIES,MHO5054,SIM,1.0\n'
+        command = {'type': 'ch1-probe', 'probeRatio': 10}
+        for eventually_connected in (True, False):
+            with self.subTest(eventually_connected=eventually_connected):
+                writer = ScpiConnection(identity)
+                reader = ScpiConnection(identity + b'10\n')
+                final_connection = reader if eventually_connected else TimeoutError('unavailable')
+                connections = [writer, *[TimeoutError('unavailable') for _ in range(5)], final_connection]
+                with (patch('scope_bridge.socket.create_connection', side_effect=connections) as connect,
+                      patch.object(writer, 'shutdown', create=True), patch('scope_bridge.time.sleep')):
+                    scope = RigolScope('127.0.0.1', 5025)
+                    if eventually_connected:
+                        self.assertEqual(scope.configure(command)['mismatches'], [])
+                        self.assertEqual(reader.commands, ['*IDN?', ':CHANnel1:PROBe?'])
+                    else:
+                        with self.assertRaisesRegex(TimeoutError, 'unavailable'):
+                            scope.configure(command)
+                self.assertEqual(writer.commands, ['*IDN?', ':CHANnel1:PROBe 10'])
+                self.assertEqual(connect.call_count, 7)
+
+    def test_ch3_probe_action_targets_only_ch3_and_checks_readback(self):
+        identity = b'RIGOL TECHNOLOGIES,MHO5054,SIM,1.0\n'
+        for actual in (1, 10):
+            with self.subTest(actual=actual):
+                writer = ScpiConnection(identity)
+                reader = ScpiConnection(identity + f'{actual}\n'.encode())
+                with (patch('scope_bridge.socket.create_connection', side_effect=[writer, reader]),
+                      patch.object(writer, 'shutdown', create=True), patch('scope_bridge.time.sleep')):
+                    result = RigolScope('127.0.0.1', 5025).configure(
+                        {'type': 'channel-probe', 'channel': 3, 'probeRatio': 10})
+                self.assertEqual(writer.commands, ['*IDN?', ':CHANnel3:PROBe 10'])
+                self.assertEqual(reader.commands, ['*IDN?', ':CHANnel3:PROBe?'])
+                self.assertEqual(result['settings'], {'channel': 3, 'probeRatio': actual})
+                self.assertEqual(bool(result['mismatches']), actual != 10)
+
+    def test_t06_fine_timebase_is_written_once_and_verified_on_fresh_connection(self):
+        identity = b'RIGOL TECHNOLOGIES,MHO5054,SIM,1.0\n'
+        for vernier_reply, matches in ((b'1\n', True), (b'0\n', False)):
+            with self.subTest(vernier_reply=vernier_reply):
+                writer = ScpiConnection(identity)
+                reader = ScpiConnection(identity + b'8e-5\n' + vernier_reply)
+                with (patch('scope_bridge.socket.create_connection', side_effect=[writer, reader]),
+                      patch.object(writer, 'shutdown', create=True), patch('scope_bridge.time.sleep')):
+                    result = RigolScope('127.0.0.1', 5025).configure(
+                        {'type': 'timebase', 'timebaseSeconds': 80e-6, 'vernierTimebase': True}, t06=True)
+                self.assertEqual(writer.commands, ['*IDN?', ':TIMebase:VERNier ON', ':TIMebase:MAIN:SCALe 8e-05'])
+                self.assertEqual(reader.commands, ['*IDN?', ':TIMebase:MAIN:SCALe?', ':TIMebase:VERNier?'])
+                self.assertEqual(not result['mismatches'], matches)
+
     def test_instrument_rounding_is_reported_with_actual_values(self):
         result, _ = self.invoke(
             {'type': 'apply', 'channel': 2, 'scaleVolts': 0.023, 'offsetVolts': 0},
@@ -160,6 +224,7 @@ class ScopeSettingsTests(unittest.TestCase):
             {'type': 'apply', 'channel': 1, 'scaleVolts': 1, 'offsetVolts': value}
             for value in [None, float('nan'), float('inf'), False, '0;*RST']
         ]
+        commands += [{'type': 'ch1-probe', 'probeRatio': ratio} for ratio in (None, 0, 20, True, '10')]
         commands += [{'type': 'timebase', 'timebaseSeconds': 0}, {'type': 'reset'}]
         with patch('scope_bridge.socket.create_connection') as connect:
             for command in commands:
@@ -200,26 +265,29 @@ class ScopeAcquisitionTests(unittest.TestCase):
             return RigolScope('127.0.0.1', 5025).acquisition({'type': action, **options})
 
     def test_read_status_does_not_change_acquisition(self):
-        result = self.invoke('acquisition-read', b'WAIT\n')
+        result = self.invoke('acquisition-read', b'WAIT\n5e7\n')
         self.assertEqual(result['acquisition']['triggerStatus'], 'WAIT')
-        self.assertEqual(self.connection.commands, ['*IDN?', ':TRIGger:STATus?'])
+        self.assertEqual(result['acquisition']['sampleRate'], 50_000_000)
+        self.assertEqual(self.connection.commands, ['*IDN?', ':TRIGger:STATus?', ':ACQuire:SRATe?'])
 
     def test_run_stop_uses_actual_state_for_both_directions(self):
         for before in ('STOP', 'RUN', 'TD', 'WAIT', 'AUTO'):
             after = 'RUN' if before == 'STOP' else 'STOP'
-            result = self.invoke('run-stop', f'{before}\n{after}\n'.encode())
+            result = self.invoke('run-stop', f'{before}\n{after}\n5e7\n'.encode())
             sent = ':RUN' if before == 'STOP' else ':STOP'
             self.assertEqual(result['acquisition']['triggerStatus'], after)
             self.assertEqual(result['acquisition']['command'], sent)
-            self.assertEqual(self.connection.commands, ['*IDN?', ':TRIGger:STATus?', sent, ':TRIGger:STATus?'])
+            self.assertEqual(result['acquisition']['sampleRate'], 50_000_000)
+            self.assertEqual(self.connection.commands, ['*IDN?', ':TRIGger:STATus?', sent, ':TRIGger:STATus?', ':ACQuire:SRATe?'])
 
     def test_single_accepts_waiting_or_fast_completed_trigger_without_opc_wait(self):
         for after in ('WAIT', 'STOP', 'RUN', 'TD', 'AUTO'):
-            result = self.invoke('single', f'STOP\n{after}\nSING\n'.encode())
+            result = self.invoke('single', f'STOP\n{after}\nSING\n5e7\n'.encode())
             self.assertEqual(result['acquisition']['triggerStatus'], after)
             self.assertIn(':SINGle', self.connection.commands)
             self.assertNotIn('*OPC?', self.connection.commands)
             self.assertNotIn(':RUN', self.connection.commands)
+            self.assertEqual(result['acquisition']['sampleRate'], 50_000_000)
 
     def test_point_count_is_set_and_verified_before_new_run_or_single(self):
         for action, before, after, sent in (('run-stop', 'STOP', 'RUN', ':RUN'),
@@ -227,20 +295,29 @@ class ScopeAcquisitionTests(unittest.TestCase):
                                           ('single', 'RUN', 'STOP', ':SINGle')):
             for depth in (10000, 100000, 1000000):
                 with self.subTest(action=action, before=before, depth=depth):
-                    replies = f'{before}\n1\n{depth:.3E}\n{after}\n' + ('SING\n' if action == 'single' else '')
+                    replies = f'{before}\n1\n{depth:.3E}\n{after}\n' + ('SING\n' if action == 'single' else '') + '5e7\n'
                     result = self.invoke(action, replies.encode(), memoryDepth=depth)
                     commands = self.connection.commands
                     self.assertEqual(result['acquisition']['memoryDepth'], depth)
                     self.assertLess(commands.index(f':ACQuire:MDEPth {depth}'), commands.index(':ACQuire:MDEPth?'))
                     self.assertLess(commands.index(':ACQuire:MDEPth?'), commands.index(sent))
                     self.assertNotIn('*OPC?', commands[commands.index(sent) + 1:])
+                    self.assertEqual(result['acquisition']['sampleRate'], 50_000_000)
+                    self.assertGreater(commands.index(':ACQuire:SRATe?'), commands.index(sent))
 
     def test_stopping_or_reading_does_not_resize_existing_record(self):
-        for action, replies in (('run-stop', b'RUN\nSTOP\n'), ('stop', b'WAIT\nSTOP\n'),
-                                ('acquisition-read', b'STOP\n')):
+        for action, replies in (('run-stop', b'RUN\nSTOP\n5e7\n'), ('stop', b'WAIT\nSTOP\n5e7\n'),
+                                ('acquisition-read', b'STOP\n5e7\n')):
             result = self.invoke(action, replies, memoryDepth=10000)
             self.assertIsNone(result['acquisition']['memoryDepth'])
             self.assertFalse(any('MDEPth' in value for value in self.connection.commands))
+            self.assertEqual(result['acquisition']['sampleRate'], 50_000_000)
+
+    def test_invalid_sample_rate_is_not_reported_as_valid_acquisition_metadata(self):
+        for rate in ('0', '-1', 'nan', 'inf', 'invalid'):
+            with self.subTest(rate=rate), self.assertRaises(ValueError):
+                self.invoke('acquisition-read', f'STOP\n{rate}\n'.encode())
+            self.assertTrue(all(command.endswith('?') for command in self.connection.commands))
 
     def test_invalid_depth_is_rejected_without_opening_connection(self):
         for depth in (0, 1000, 10000.0, True, '10000', 500000000):
@@ -355,9 +432,26 @@ class SupplySettingsTests(unittest.TestCase):
         return result, connection.commands
 
     def test_read_is_query_only(self):
-        result, commands = self.invoke({'type': 'read', 'channel': 2}, b'3.3\n0.1\n0x0024\n')
+        result, commands = self.invoke({'type': 'read', 'channel': 2},
+            b'3.3\n0.1\n0x0024\n3.281\n0.087\n')
         self.assertEqual(result['settings'], {'channel': 2, 'voltage': 3.3, 'current': 0.1, 'output': True})
-        self.assertEqual(commands, ['*IDN?', 'CH2:VOLTage?', 'CH2:CURRent?', 'SYSTem:STATus?'])
+        self.assertEqual(result['readbackKind'], 'programmed-setpoints')
+        self.assertEqual(result['measurement']['channel'], 2)
+        self.assertEqual(result['measurement']['measuredVoltageVolts'], 3.281)
+        self.assertEqual(result['measurement']['measuredCurrentAmps'], .087)
+        self.assertEqual(result['measurement']['outputEnabled'], True)
+        self.assertEqual(result['measurement']['readbackKind'], 'measured-output')
+        self.assertEqual(commands, ['*IDN?', 'CH2:VOLTage?', 'CH2:CURRent?', 'SYSTem:STATus?',
+                                    'MEASure:VOLTage? CH2', 'MEASure:CURRent? CH2'])
+
+    def test_read_rejects_invalid_actual_measurement_without_writing(self):
+        for value in (b'nan', b'-0.1', b'33'):
+            with self.subTest(value=value):
+                connection = ScpiConnection(self.identity + b'5\n0.5\n0x0014\n' + value + b'\n0.1\n')
+                with patch('scope_bridge.socket.create_connection', return_value=connection):
+                    with self.assertRaises(ValueError):
+                        SiglentSupply('127.0.0.1').configure({'type': 'read', 'channel': 1})
+                self.assertTrue(all(command.endswith('?') or command.startswith('MEASure:') for command in connection.commands))
 
     def test_apply_sets_current_limit_before_voltage_on_selected_channel_only(self):
         for channel in (1, 2):
@@ -372,6 +466,84 @@ class SupplySettingsTests(unittest.TestCase):
                 ])
                 self.assertEqual(result['mismatches'], [])
                 self.assertFalse(any('OUTP' in command.upper() for command in commands))
+
+    def test_batch_voltage_changes_only_selected_voltage_and_preserves_current_and_outputs(self):
+        for channel in (1, 2):
+            for voltage in (3, 5, 5.5):
+                with self.subTest(channel=channel, voltage=voltage):
+                    result, commands = self.invoke(
+                        {'type': 'batch-voltage', 'channel': channel, 'voltage': voltage, 'expectedCurrent': .12},
+                        f'0x0034\n5\n0.12\n{voltage}\n0.12\n0x0034\n'.encode())
+                    self.assertEqual([command for command in commands if not command.endswith('?')],
+                                     [f'CH{channel}:VOLTage {voltage:g}'])
+                    self.assertEqual(result['settings'], {'channel': channel, 'voltage': voltage,
+                                                         'current': .12, 'output': True})
+                    self.assertEqual(result['previousSettings']['voltage'], 5)
+                    self.assertEqual(result['mismatches'], [])
+                    self.assertEqual(result['readbackKind'], 'programmed-setpoints')
+                    self.assertTrue(result['voltageOnly'])
+                    self.assertFalse(any(f'CH{3-channel}:' in command for command in commands))
+
+    def test_batch_voltage_restore_uses_explicit_saved_voltage_without_current_write(self):
+        result, commands = self.invoke(
+            {'type': 'batch-voltage', 'channel': 1, 'voltage': 4.78, 'expectedCurrent': .12, 'restoreVoltage': True},
+            b'0x0014\n5.5\n0.12\n4.78\n0.12\n0x0014\n')
+        self.assertEqual([command for command in commands if not command.endswith('?')], ['CH1:VOLTage 4.78'])
+        self.assertTrue(result['restoreVoltage'])
+        self.assertEqual(result['mismatches'], [])
+
+    def test_batch_voltage_rejects_off_output_mode_timer_and_current_drift_before_writing(self):
+        cases = ((1, b'0x0004\n'), (2, b'0x0014\n'),
+                 (1, b'0x0018\n'), (1, b'0x0054\n'), (2, b'0x00b4\n'),
+                 (1, b'0x0014\n5\n0.5\n'))
+        for channel, replies in cases:
+            with self.subTest(channel=channel, replies=replies):
+                connection = ScpiConnection(self.identity + replies)
+                with patch('scope_bridge.socket.create_connection', return_value=connection):
+                    with self.assertRaises(ValueError):
+                        SiglentSupply('127.0.0.1').configure(
+                            {'type': 'batch-voltage', 'channel': channel, 'voltage': 3, 'expectedCurrent': .12})
+                self.assertTrue(all(command.endswith('?') for command in connection.commands))
+
+    def test_batch_voltage_reports_voltage_or_current_mismatch_without_restoring_or_toggling(self):
+        for actual_voltage, actual_current, mismatch in ((4.9, .12, 'voltage'), (5, .2, 'current')):
+            with self.subTest(mismatch=mismatch):
+                result, commands = self.invoke(
+                    {'type': 'batch-voltage', 'channel': 1, 'voltage': 5, 'expectedCurrent': .12},
+                    f'0x0014\n3\n0.12\n{actual_voltage}\n{actual_current}\n0x0014\n'.encode())
+                self.assertEqual(result['mismatches'], [mismatch])
+                self.assertEqual([command for command in commands if not command.endswith('?')], ['CH1:VOLTage 5'])
+
+    def test_batch_voltage_post_write_state_drift_aborts_without_replaying(self):
+        for status in (0x0004, 0x0034, 0x0018, 0x0054):
+            with self.subTest(status=status):
+                connection = ScpiConnection(self.identity + f'0x0014\n3\n0.12\n5\n0.12\n{status:#x}\n'.encode())
+                with patch('scope_bridge.socket.create_connection', return_value=connection) as connect:
+                    with self.assertRaisesRegex(RuntimeError, 'state changed'):
+                        SiglentSupply('127.0.0.1').configure(
+                            {'type': 'batch-voltage', 'channel': 1, 'voltage': 5, 'expectedCurrent': .12})
+                connect.assert_called_once()
+                self.assertEqual([command for command in connection.commands if not command.endswith('?')], ['CH1:VOLTage 5'])
+
+    def test_batch_voltage_lost_readback_does_not_replay_write(self):
+        connection = ScpiConnection(self.identity + b'0x0014\n3\n0.12\n')
+        with patch('scope_bridge.socket.create_connection', return_value=connection) as connect:
+            with self.assertRaises(ConnectionError):
+                SiglentSupply('127.0.0.1').configure(
+                    {'type': 'batch-voltage', 'channel': 1, 'voltage': 5, 'expectedCurrent': .12})
+        connect.assert_called_once()
+        self.assertEqual([command for command in connection.commands if not command.endswith('?')], ['CH1:VOLTage 5'])
+
+    def test_batch_voltage_rejects_invalid_targets_and_missing_current_before_connecting(self):
+        invalid = [{'voltage': value, 'expectedCurrent': .12} for value in (0, 3.1, 6, None, True, float('nan'))]
+        invalid += [{'voltage': 5, 'expectedCurrent': value} for value in (None, True, -.1, 3.3, float('inf'))]
+        invalid += [{'voltage': value, 'expectedCurrent': .12, 'restoreVoltage': True} for value in (-.01, 6.01)]
+        invalid += [{'voltage': 5, 'expectedCurrent': .12, 'restoreVoltage': 1}]
+        with patch('scope_bridge.socket.create_connection') as connect:
+            for options in invalid:
+                with self.subTest(options=options), self.assertRaises(ValueError):
+                    SiglentSupply('127.0.0.1').configure({'type': 'batch-voltage', 'channel': 1, **options})
+            connect.assert_not_called()
 
     def test_tracking_and_active_channel_timer_prevent_writes(self):
         for channel, status in [(1, '0x0008'), (1, '0x000c'), (1, '0x0044'), (2, '0x0084')]:
@@ -496,7 +668,7 @@ class ScopeCaptureTests(unittest.TestCase):
             values = ','.join(f'{index * 0.001:.9E}' for index in range(start - 1, stop)).encode()
             if fault == 'short' and start > 1:
                 data += block(b'1')
-                for _ in range(2):
+                for _ in range(5):
                     data += b'CHAN1\nRAW\nASC\n' + f'STOP\n1\n{start}\n{stop}\n{stop - start + 1}\n'.encode() + block(b'1')
                 data += b'1\n'
                 return data
@@ -528,9 +700,10 @@ class ScopeCaptureTests(unittest.TestCase):
         connection = ScpiConnection(self.full_record(fault='short'))
         events = []
         with patch('scope_bridge.socket.create_connection', return_value=connection):
-            with self.assertRaisesRegex(ValueError, 'incomplete'):
+            with self.assertRaisesRegex(ValueError, 'incomplete.*after 6 attempts'):
                 RigolScope('127.0.0.1', 5025).capture_stopped(emit=events.append)
         self.assertEqual(len([event for event in events if event['state'] == 'capture-chunk']), 1)
+        self.assertEqual(connection.commands.count(':WAVeform:DATA?'), 7)
         self.assertIn(':WAVeform:MODE NORM', connection.commands)
         self.assertNotIn(':RUN', connection.commands)
 
@@ -566,14 +739,14 @@ class ScopeCaptureTests(unittest.TestCase):
         self.assertNotIn(':DISPlay:DATA? JPG', commands)
         self.assertNotIn(':RUN', commands)
 
-    def test_repeated_screenshot_failure_aborts_before_waveform_and_names_command(self):
+    def test_repeated_screenshot_failure_keeps_waveform_and_names_command(self):
         self.image.side_effect = TimeoutError('timed out')
-        connection = ScpiConnection(self.full_record(points=7))
-        with patch('scope_bridge.socket.create_connection', return_value=connection):
-            with self.assertRaisesRegex(ConnectionError, ':DISPlay:DATA.*3 fresh connections'):
-                RigolScope('127.0.0.1', 5025).capture_stopped()
-        self.assertEqual(self.image.call_count, 3)
-        self.assertNotIn(':WAVeform:DATA?', connection.commands)
+        result, commands = self.invoke(self.full_record(points=7))
+        self.assertEqual(self.image.call_count, 6)
+        self.assertTrue(any(':DISPlay:DATA? JPG failed after 6 fresh connections' in warning
+                            for warning in result['warnings']))
+        self.assertEqual(result['screenshotStatus'], 'missing')
+        self.assertIn(':WAVeform:DATA?', commands)
 
     def test_transport_failure_reconnects_and_rejects_a_different_record(self):
         replies = self.full_record(points=7)
@@ -608,6 +781,162 @@ class ScopeCaptureTests(unittest.TestCase):
         self.assertEqual(result['transportReconnects'][0]['start'], 1)
         self.assertEqual(result['channels'][0]['points'], 7)
         self.assertNotIn(':RUN', fresh.commands)
+
+    def adaptive_capture(self, waveform_fault, events, *, window=(4001, 19007), changed_after_reconnect=None,
+                         failed_connections=(), retry_progress=None):
+        from instrument_simulator import Simulator
+
+        simulator = Simulator()
+        simulator.trigger_status = 'STOP'
+        simulator.enabled_channels = [1]
+        initial_readout = simulator.waveform.copy()
+        connections = []
+        connection_attempts = 0
+        reads = []
+
+        class ReplyBuffer(io.BytesIO):
+            timeout = False
+
+            def read(self, size=-1):
+                if self.timeout:
+                    raise TimeoutError('waveform data timed out')
+                return super().read(size)
+
+        class WaveformConnection(ScpiConnection):
+            def __init__(self):
+                self.commands = []
+                self.responses = ReplyBuffer()
+
+            def sendall(self, payload):
+                super().sendall(payload)
+                command = self.commands[-1]
+                reply = None
+                if command == ':WAVeform:DATA?':
+                    start, stop = (int(simulator.waveform[key]) for key in ('START', 'STOP'))
+                    reads.append((start, stop))
+                    fault = waveform_fault(start, stop)
+                    if fault == 'timeout':
+                        self.responses.timeout = True
+                        return
+                    if fault == 'short':
+                        reply = b'0'
+                if changed_after_reconnect and len(connections) > 1 and command == changed_after_reconnect[0]:
+                    reply = changed_after_reconnect[1]
+                if reply is None:
+                    reply, disconnect = simulator.execute(command, 'scope')
+                    if disconnect:
+                        raise AssertionError(f'Unexpected simulator disconnect at {command}')
+                if isinstance(reply, str):
+                    response = reply.encode('ascii') + b'\n'
+                elif isinstance(reply, bytes):
+                    length = str(len(reply)).encode('ascii')
+                    response = b'#' + str(len(length)).encode('ascii') + length + reply + b'\r\n'
+                else:
+                    return
+                self.responses.seek(0)
+                self.responses.truncate()
+                self.responses.write(response)
+                self.responses.seek(0)
+
+        def connect(*_args, **_kwargs):
+            nonlocal connection_attempts
+            connection_attempts += 1
+            if connection_attempts in failed_connections:
+                raise TimeoutError('simulated reconnect timeout')
+            connection = WaveformConnection()
+            connections.append(connection)
+            return connection
+
+        with patch('scope_bridge.socket.create_connection', side_effect=connect):
+            capture = RigolScope('127.0.0.1', 5025).capture_stopped(
+                emit=events.append, point_window=lambda _info: window, include_screenshot=False,
+                require_already_stopped=True, adaptive_chunks=True, retry_progress=retry_progress,
+            )
+        self.assertEqual(simulator.trigger_status, 'STOP')
+        self.assertEqual(simulator.waveform, initial_readout)
+        for connection in connections:
+            self.assertNotIn(':RUN', connection.commands)
+            self.assertNotIn(':STOP', connection.commands)
+            self.assertNotIn(':SINGle', connection.commands)
+        self.assertEqual(capture['channels'][0]['points'], simulator.memory_depth)
+        rows = [line for event in events if event['state'] == 'capture-chunk' for line in event['csv'].splitlines()]
+        self.assertEqual(len(rows), window[1] - window[0] + 1)
+        for point, row in enumerate(rows, window[0]):
+            time_seconds, voltage = map(float, row.split(','))
+            self.assertAlmostEqual(time_seconds, (point - 1) * 1e-6 - 4e-6)
+            self.assertAlmostEqual(voltage, (point - 4) * 0.01)
+        return capture, reads, connections
+
+    def test_adaptive_capture_shrinks_a_short_later_range_without_rewriting_points(self):
+        window = (4001, 24507)
+        initial_range = (4001, 14000)
+        short_range = (14001, 24000)
+
+        def waveform_fault(start, stop):
+            return 'short' if (start, stop) == short_range else None
+
+        events = []
+        capture, reads, _ = self.adaptive_capture(waveform_fault, events, window=window)
+        chunks = [event for event in events if event['state'] == 'capture-chunk']
+        self.assertEqual(reads.count(initial_range), 1)
+        self.assertEqual(reads.count(short_range), 1)
+        self.assertIn((14001, 16500), reads)
+        self.assertTrue(any('2500 points' in warning for warning in capture['warnings']))
+        self.assertEqual((chunks[0]['start'], chunks[0]['points']), (4001, 10000))
+        self.assertEqual((chunks[1]['start'], chunks[1]['points']), (14001, 2500))
+
+    def test_adaptive_capture_recovers_from_stalled_first_range_on_verified_fresh_connections(self):
+        first_range = (4001, 14000)
+        retry_range = (4001, 6500)
+        stalls = {first_range: 1, retry_range: 4}
+
+        def waveform_fault(start, stop):
+            read_range = (start, stop)
+            if stalls.get(read_range, 0):
+                stalls[read_range] -= 1
+                return 'timeout'
+            return None
+
+        events = []
+        attempts = []
+        capture, reads, connections = self.adaptive_capture(waveform_fault, events,
+                                                            retry_progress=lambda **fields: attempts.append(fields))
+        self.assertEqual(reads.count(first_range), 1)
+        self.assertEqual(reads.count(retry_range), 5)
+        self.assertEqual([row['retryChunkPoints'] for row in capture['transportReconnects']], [2500] * 5)
+        self.assertEqual([(event['start'], event['points']) for event in events if event['state'] == 'capture-chunk'][0],
+                         (4001, 2500))
+        self.assertEqual(len(connections), 6)
+        self.assertEqual(attempts, [{'channel': 1, 'attempt': number, 'maxAttempts': 6}
+                                  for number in range(2, 7)])
+        for connection in connections[1:]:
+            self.assertIn(':WAVeform:DATA?', connection.commands)
+            before_data = connection.commands[:connection.commands.index(':WAVeform:DATA?')]
+            for query in ('*IDN?', ':TRIGger:STATus?', ':ACQuire:MDEPth?', ':ACQuire:SRATe?', ':ACQuire:TYPE?',
+                          ':TIMebase:MAIN:SCALe?', ':WAVeform:PREamble?', ':CHANnel1:SCALe?', ':CHANnel1:OFFSet?'):
+                self.assertIn(query, before_data)
+
+    def test_adaptive_capture_rejects_a_changed_record_after_a_stalled_first_range(self):
+        events = []
+        with self.assertRaisesRegex(RuntimeError, 'Stopped acquisition changed'):
+            self.adaptive_capture(lambda _start, _stop: 'timeout', events,
+                                  changed_after_reconnect=(':ACQuire:SRATe?', '2e6'))
+        self.assertFalse(any(event['state'] == 'capture-chunk' for event in events))
+
+    def test_adaptive_capture_counts_failed_reconnects_against_existing_chunk_budget(self):
+        def waveform_fault(start, stop):
+            return 'timeout' if (start, stop) == (4001, 14000) else None
+
+        events = []
+        capture, reads, connections = self.adaptive_capture(waveform_fault, events, failed_connections=(2, 3, 4, 5))
+        self.assertEqual(len(connections), 2)
+        self.assertEqual(reads[:2], [(4001, 14000), (4001, 6500)])
+        self.assertEqual([row['attempt'] for row in capture['transportReconnects']], [6])
+
+        events = []
+        with self.assertRaisesRegex(ConnectionError, 'reconnect failed at CH1 points 4001-14000 after 6 attempts'):
+            self.adaptive_capture(waveform_fault, events, failed_connections=(2, 3, 4, 5, 6))
+        self.assertFalse(any(event['state'] == 'capture-chunk' for event in events))
 
     def test_already_stopped_full_capture_saves_without_stop_or_run(self):
         replies = self.full_record(points=7).replace(b'RUN\n1\nSTOP\n', b'STOP\nSTOP\n', 1)
@@ -675,7 +1004,8 @@ class ScopeCaptureStoreTests(unittest.TestCase):
         self.root = Path(self.temporary.name) / 'runs'
 
     def test_full_capture_writes_all_files_and_removes_marker_only_after_completion(self):
-        store = ScopeCaptureStore(self.root, '32mV')
+        store = ScopeCaptureStore(self.root, '32mV', chip_threshold=32,
+                                  threshold_metadata={'thresholdEncoding': 'code-times-8mv-v2', 'chipThresholdCode': 4})
         self.addCleanup(store.close)
         self.assertTrue(store.marker.exists())
         connection = ScpiConnection(ScopeCaptureTests.full_record())
@@ -693,6 +1023,8 @@ class ScopeCaptureStoreTests(unittest.TestCase):
         info = json.loads((store.directory / '32mV_1.json').read_text(encoding='utf-8'))
         self.assertTrue(info['complete'])
         self.assertEqual(info['threshold'], '32mV')
+        self.assertEqual(info['thresholdEncoding'], 'code-times-8mv-v2')
+        self.assertEqual(info['chipThresholdCode'], 4)
         self.assertEqual(info['channels'][0]['points'], 25003)
         self.assertIn('captureTime', info)
         self.assertNotIn('screenshotJpeg', info)
@@ -739,9 +1071,10 @@ class ScopeCaptureStoreTests(unittest.TestCase):
         self.assertTrue(store.marker.exists())
         self.assertFalse((store.directory / '32mV_1.json').exists())
 
-    def test_default_directory_is_runs_beside_bridge(self):
+    def test_default_source_is_external_e_and_archive_stays_local_d(self):
         import scope_bridge
-        self.assertEqual(DEFAULT_RUNS_DIRECTORY, Path(scope_bridge.__file__).resolve().parent / 'runs')
+        self.assertEqual(DEFAULT_RUNS_DIRECTORY, Path('E:/runs'))
+        self.assertEqual(scope_bridge.DEFAULT_ARCHIVE_DIRECTORY, Path(scope_bridge.__file__).resolve().parent / 'runs')
 
     def test_failure_marker_records_command_and_partial_counts_without_success_json(self):
         store = ScopeCaptureStore(self.root, '32mV')
@@ -750,14 +1083,17 @@ class ScopeCaptureStoreTests(unittest.TestCase):
         marker = store.marker.read_text(encoding='utf-8')
         self.assertIn('INCOMPLETE', marker)
         self.assertIn(':DISPlay:DATA? JPG', marker)
-        self.assertIn('20261117-capture-10k', marker)
+        from scope_bridge import BRIDGE_BUILD
+        self.assertIn(BRIDGE_BUILD, marker)
         self.assertEqual(list(store.directory.glob('*.json')), [])
 
 
 class ScopeControlEndpointTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.bridge = BridgeState('127.0.0.1', 5025, 1000, ['http://localhost:8000'], 'test-secret')
+        cls.storage_temporary = tempfile.TemporaryDirectory()
+        cls.bridge = BridgeState('127.0.0.1', 5025, 1000, ['http://localhost:8000'], 'test-secret',
+                                 Path(cls.storage_temporary.name) / 'runs')
         handler = type('TestScopeHandler', (ScopeBridgeHandler,), {'bridge': cls.bridge})
         cls.server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
         cls.server.daemon_threads = True
@@ -770,6 +1106,7 @@ class ScopeControlEndpointTests(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.thread.join(timeout=2)
+        cls.storage_temporary.cleanup()
 
     def connect(self, key='test-secret', origin='http://localhost:8000', path='/scope-control'):
         stream = socket.create_connection(self.server.server_address, timeout=2)
@@ -987,13 +1324,15 @@ class ScopeControlEndpointTests(unittest.TestCase):
 
     def test_shutdown_scope_is_stop_only_even_when_already_stopped(self):
         for before in ('RUN', 'STOP'):
-            connection = ScpiConnection(f'RIGOL,MHO5054,SIM,1\n{before}\nSTOP\n'.encode())
+            connection = ScpiConnection(f'RIGOL,MHO5054,SIM,1\n{before}\nSTOP\n5e7\n'.encode())
             handler = object.__new__(ScopeBridgeHandler); handler.bridge = self.bridge
             with patch('scope_bridge.socket.create_connection', return_value=connection):
                 result = handler.shutdown_instrument('scope', {'ip': '127.0.0.1'})
             self.assertEqual(result['state'], 'ok')
             self.assertIn(':STOP', connection.commands)
             self.assertNotIn(':RUN', connection.commands)
+            self.assertEqual([command for command in connection.commands if not command.endswith('?')], [':STOP'])
+            self.assertEqual(result['acquisition']['sampleRate'], 50_000_000)
 
 
 if __name__ == '__main__':
