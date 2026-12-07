@@ -1,0 +1,1 @@
+caa6098e71b2ac4fdd19f8d2d3b7cd79413651851f19c21bf79c89b7333f0c56  ASC-WebUSB-Driver-Setup.exe

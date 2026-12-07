@@ -26,13 +26,32 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Check JavaScript syntax
+        run: |
+          node --check app.js
+          node --check usb_transport.js
+
+      - name: Test Bluetooth and WebUSB workflows
+        run: node --test tests/*.js
+
       - name: Configure Pages
         uses: actions/configure-pages@v5
+
+      - name: Prepare public website
+        run: |
+          mkdir _site
+          cp index.html app.js usb_transport.js styles.css README.md .nojekyll _site/
+          cp -R assets docs third_party _site/
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: .
+          path: _site
 
       - name: Deploy
         id: deployment

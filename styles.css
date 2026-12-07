@@ -15,8 +15,16 @@
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
 }
 
+body[data-transport="usb"] .reg-panel {
+  grid-column: 1 / -1;
+}
+
 * {
   box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
 }
 
 body {
@@ -84,7 +92,7 @@ button:disabled {
 
 .topbar {
   display: grid;
-  grid-template-columns: minmax(300px, 1fr) auto auto minmax(300px, 400px) auto;
+  grid-template-columns: minmax(300px, 1fr) auto auto;
   gap: 14px;
   align-items: center;
   margin-bottom: 12px;
@@ -256,6 +264,160 @@ h2 {
 
 .device-picker label {
   min-width: 0;
+}
+
+.communication-panel {
+  margin-bottom: 12px;
+}
+
+.communication-head {
+  margin-bottom: 14px;
+}
+
+.communication-controls {
+  display: grid;
+  grid-template-columns: 170px minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.communication-controls label {
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.communication-controls input,
+.communication-controls select {
+  width: 100%;
+  min-width: 0;
+  height: 40px;
+  margin-top: 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0 10px;
+  background: #fff;
+  color: var(--text);
+  font-size: 14px;
+}
+
+.communication-controls .device-picker {
+  max-width: 580px;
+  gap: 14px;
+}
+
+.usb-settings {
+  min-width: 0;
+}
+
+.usb-connection-fields {
+  display: grid;
+  grid-template-columns: 150px 140px minmax(0, 1fr);
+  gap: 12px;
+  align-items: end;
+}
+
+.usb-browser-hint {
+  align-self: center;
+  margin: 20px 0 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.usb-setup {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px 20px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.usb-setup p {
+  margin: 0;
+  color: var(--muted);
+}
+
+.usb-setup code {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.usb-setup-links {
+  display: flex;
+  gap: 8px 18px;
+  flex-wrap: wrap;
+}
+
+.usb-setup a {
+  color: var(--blue);
+  text-underline-offset: 3px;
+}
+
+.usb-setup a:hover {
+  color: var(--blue-dark);
+}
+
+.usb-driver-guide {
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.usb-driver-guide summary {
+  width: fit-content;
+  color: var(--blue);
+  cursor: pointer;
+}
+
+.usb-driver-guide[open] summary {
+  margin-bottom: 8px;
+}
+
+.usb-driver-guide ol {
+  margin: 0;
+  padding-left: 20px;
+}
+
+.usb-driver-guide li + li {
+  margin-top: 4px;
+}
+
+.usb-driver-guide p {
+  margin: 8px 0 0;
+}
+
+.usb-driver-guide code {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.usb-connection-status {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.usb-connection-status.ok,
+.usb-connection-status[data-level="pass"] {
+  color: var(--green);
+}
+
+.usb-connection-status.error,
+.usb-connection-status[data-level="fail"] {
+  color: var(--red);
+}
+
+.usb-connection-status[data-level="running"] {
+  color: var(--blue);
 }
 
 .device-picker select,
@@ -1062,6 +1224,20 @@ pre {
     grid-template-columns: 1fr;
   }
 
+  .communication-controls {
+    grid-template-columns: 150px minmax(0, 1fr);
+    gap: 14px;
+  }
+
+  .usb-connection-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .usb-browser-hint {
+    grid-column: 1 / -1;
+    margin: 0;
+  }
+
   .power-field-row {
     grid-template-columns: 130px minmax(180px, 1fr) 160px 58px;
   }
@@ -1097,6 +1273,27 @@ pre {
   .topbar {
     gap: 12px;
     margin-bottom: 12px;
+  }
+
+  .communication-controls {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+
+  .communication-head {
+    gap: 14px;
+  }
+
+  .communication-head .actions {
+    width: 100%;
+  }
+
+  .communication-controls .device-picker {
+    max-width: none;
+  }
+
+  .usb-setup {
+    gap: 8px;
   }
 
   .brand-logo {

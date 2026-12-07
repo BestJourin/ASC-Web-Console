@@ -1,7 +1,7 @@
 # Sivy ASC Register Console
 
-This repository publishes the Web Bluetooth console for the Sivy-1 ASC
-register bring-up firmware. The live page is available at:
+This repository publishes a Bluetooth and USB-I2C register console for the
+Sivy ASC evaluation board. The live page is available at:
 
 ```text
 https://bestjourin.github.io/ASC-Web-Console/
@@ -19,12 +19,14 @@ selected language is stored only in the browser's local storage.
 
 ## Features
 
+- Select Bluetooth or USB-I2C in the connection card. USB uses direct browser
+  WebUSB access to the CH347F. Windows uses WinUSB for the adapter's I2C interface.
 - Web Bluetooth device selection, connection state, runtime checks, logs, and
   localized error messages.
 - Status and configuration access, DAC control, sampling visualization, ASC
   profile editing, generic `REG_REQ` / `REG_RSP` operations, and BLE OTA.
-- Sivy I2C reference testing: a 29-register read-only snapshot, device-side
-  PASS/FAIL reporting, CSV export, and the guarded default
+- Sivy I2C reference testing: a 29-register read-only snapshot,
+  firmware evaluation over BLE or browser evaluation over USB, CSV export, and the guarded default
   `PW_CTRL[0x38] = 0x36DB` initialization write.
 - Complete independent writable controls for CH0 through CH3. Each channel
   exposes `CTRL`, `FEAT`, `AVG_WORKWIN`, and `AVG_WAITWIN`, calculates its own
@@ -50,17 +52,89 @@ register groups:
 | CH2 | `0x1E` | `0x20` | `0x22` | `0x24` |
 | CH3 | `0x26` | `0x28` | `0x2A` | `0x2C` |
 
-Each VTH control uses millivolts rather than a raw register value. The Sivy-1
-register table defines `VTH[15:8]` as follows:
+Each VTH control uses millivolts rather than a raw register value. The evaluation
+board manual V1.0 (2026-10-22), sections 5.4 and 7.3.1, defines `VTH[15:8]` as follows:
 
 ```text
-raw code 0x00..0xFF = 8..2048 mV
-VTH_code = VTH_mV / 8 - 1
-VTH_mV   = (VTH_code + 1) * 8
+raw code 0x00..0xFF = 0..2040 mV
+VTH_code = VTH_mV / 8
+VTH_mV   = VTH_code * 8
 ```
 
-The input therefore accepts only `8..2048 mV` in exact `8 mV` steps. The
+The input therefore accepts only `0..2040 mV` in exact `8 mV` steps. The
 browser does not silently round an entered threshold.
+For example, CH0 enabled at gain 1x and threshold 16 mV is `CH0_CTRL[0x0E] = 0x020D`.
+
+## USB-I2C through WebUSB
+
+The public HTTPS page talks directly to CH347F through WebUSB. Use desktop
+Chrome or Edge. First connect the adapter and install WinUSB for the adapter's
+SPI/I2C/JTAG interface on Windows. Then select **USB-IIC**, click **Connect device**,
+and select the CH347 in the browser's device picker. Bluetooth and USB share
+register reads/writes, the 29-register snapshot, channel controls, clock controls,
+and power-register controls.
+
+### One driver installer
+
+On Windows 10/11 x64, download [ASC WebUSB Driver Setup](assets/driver/ASC-WebUSB-Driver-Setup.exe)
+from the console's **Install USB driver** link. Plug in the CH347F, run the EXE,
+and approve the Windows administrator prompt. The installer automatically matches
+**VID 1A86 / PID 55DE / MI 04** and installs WinUSB. Users do not choose an
+interface, enter IDs, install Python, or run command scripts.
+
+Return to the public HTTPS page and click **Connect device**. The browser asks
+for permission to access the selected USB adapter. The device driver remains
+installed for subsequent visits. MI 00 and MI 02 serve the adapter's serial ports.
+
+[Driver setup and vendor-driver restoration](docs/webusb-driver.md)
+
+The installer is built from the source in `installer/` with libwdi. WinUSB is a
+Microsoft system driver. The setup EXE currently has no publisher Authenticode
+signature, so Windows may show an unknown-publisher or SmartScreen prompt.
+Driver installation and the browser's device authorization require user consent.
+See `installer/README.md` for the build and license information.
+
+WinUSB binding changes the driver used for MI 04. WCH DLL applications require
+the WCH driver for that interface, so restore it when returning to those tools.
+The original WCH ZIP contains architecture-specific drivers and SDK files. This
+console's one-file installer replaces that manual setup for WebUSB use.
+
+### Board connection and register access
+
+Power the ASC evaluation board through Type-C. With power off when changing
+connections, set BSL=0 and VOUT_SEL=3.3V, then connect SDA, SCL and DGND. Use
+7-bit address 0x78 when A2/A1/A0 are zero and start at 100 kHz. A connection
+reads GLB_CTRL0 directly to verify that the ASC responds. The adapter alone
+appearing in the device picker does not establish a working I2C connection.
+
+The browser transport claims the CH347F interface, selects its I2C pin
+function, and uses the documented CH347 I2C stream protocol. Register addresses
+are 8-bit, and register data is 16-bit, high byte first. A write sends both data
+bytes in one transaction. Reads use a repeated start and NACK the final byte.
+Each transaction includes STOP, with an additional best-effort STOP after a
+failed transaction. Writes are not repeated automatically.
+
+Disconnect in the page before another application takes the adapter. Closing
+the page releases the browser's USB device claim. The page is delivered by
+GitHub Pages and does not require a local communication server or launcher.
+
+### I2C failures
+
+The former message `I2C transfer failed. The connection was closed` meant that
+the WCH DLL reported failure and the local service released its device handle.
+It did not identify which address or data byte was rejected. If the vendor
+application also fails before a driver change, incomplete I2C transactions,
+board power, bus levels and the slave's state remain possible causes. Prior
+recovery after an ASC power cycle makes the slave/bus state worth checking.
+
+CH347F may return a reply truncated at NACK. The WebUSB transport checks each
+address/data ACK and sends STOP on failure rather than waiting for bytes the
+adapter will never return. A physically held bus may still need the board's
+power-cycle procedure. SDA/SCL waveforms are needed to identify that root cause.
+
+The USB adapter provides ASC register access. The BLE controller provides
+board power switching, DAC controls, MCU diagnostics, ADC notifications and OTA.
+The page shows those controls when Bluetooth is selected.
 
 ## Clock and Frequency Controls
 

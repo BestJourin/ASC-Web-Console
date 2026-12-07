@@ -1,0 +1,26 @@
+name: Build Windows driver installer
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - installer/**
+      - .github/workflows/driver-installer.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the fixed-device WinUSB installer
+        shell: powershell
+        run: .\installer\build.ps1 -WorkDirectory "$env:RUNNER_TEMP\asc-webusb-build"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ASC-WebUSB-Driver-Setup
+          path: |
+            assets/driver/ASC-WebUSB-Driver-Setup.exe
+            assets/driver/SHA256SUMS.txt

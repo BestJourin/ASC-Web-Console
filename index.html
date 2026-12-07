@@ -7,7 +7,7 @@
   <meta http-equiv="Expires" content="0">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sivy ASC Register Console</title>
-  <link rel="stylesheet" href="./styles.css?v=20260815-four-channel-pll-output">
+  <link rel="stylesheet" href="./styles.css?v=20261207-webusb">
 </head>
 <body>
   <main class="shell">
@@ -30,23 +30,69 @@
           <option value="zh">Chinese</option>
         </select>
       </div>
-      <div class="device-picker">
-        <label>扫描范围
-          <select id="deviceFilterMode">
-            <option value="allDevices" selected>全部设备</option>
-            <option value="namePrefix">名称前缀</option>
-            <option value="ascService">目标服务</option>
+    </header>
+
+    <section id="communicationPanel" class="panel communication-panel" aria-labelledby="communicationTitle">
+      <div class="panel-head communication-head">
+        <h2 id="communicationTitle">设备连接</h2>
+        <div class="actions">
+          <button id="connectBtn" class="primary">连接设备</button>
+          <button id="disconnectBtn">断开</button>
+        </div>
+      </div>
+      <div class="communication-controls">
+        <label class="transport-picker">通信方式
+          <select id="transportMode">
+            <option value="bluetooth">蓝牙</option>
+            <option value="usb">USB-IIC</option>
           </select>
         </label>
-        <label id="namePrefixLabel">前缀
-          <input id="deviceNamePrefix" type="text" value="Sivy_ASC_Test">
-        </label>
+        <div id="bluetoothSettings" class="device-picker">
+          <label>扫描范围
+            <select id="deviceFilterMode">
+              <option value="allDevices" selected>全部设备</option>
+              <option value="namePrefix">名称前缀</option>
+              <option value="ascService">目标服务</option>
+            </select>
+          </label>
+          <label id="namePrefixLabel">前缀
+            <input id="deviceNamePrefix" type="text" value="Sivy_ASC_Test">
+          </label>
+        </div>
+        <div id="usbSettings" class="usb-settings" hidden>
+          <div class="usb-connection-fields">
+            <label>IIC 地址（7 位）
+              <input id="usbI2cAddress" type="text" value="0x78" maxlength="4" spellcheck="false" autocomplete="off">
+            </label>
+            <label>IIC 速率
+              <select id="usbI2cSpeed">
+                <option value="20">20 kHz</option>
+                <option value="100" selected>100 kHz</option>
+                <option value="400">400 kHz</option>
+              </select>
+            </label>
+            <p class="usb-browser-hint">使用桌面 Chrome 或 Edge，通过 HTTPS 打开网页，点击“连接设备”选择 CH347。</p>
+          </div>
+          <div class="usb-setup">
+            <p>Windows 首次使用安装一次驱动，之后直接在网页连接。</p>
+            <div class="usb-setup-links">
+              <a id="usbDriverDownload" href="./assets/driver/ASC-WebUSB-Driver-Setup.exe" download="ASC-WebUSB-Driver-Setup.exe">安装 USB 驱动</a>
+              <a href="./docs/webusb-driver.md" target="_blank" rel="noopener">驱动安装详情</a>
+            </div>
+          </div>
+          <details class="usb-driver-guide">
+            <summary>首次安装指引</summary>
+            <ol>
+              <li>插入 USB 适配器，下载并运行驱动安装程序。</li>
+              <li>允许 Windows 管理员确认，安装程序会自动识别并配置 IIC 接口。</li>
+              <li>安装成功后回到网页，点击“连接设备”并选择 CH347。</li>
+            </ol>
+            <p>如需切回官方软件的 IIC 功能，请为同一接口恢复 WCH 驱动。</p>
+          </details>
+          <p id="usbConnectionStatus" class="usb-connection-status" role="status" aria-live="polite">等待选择 USB 设备</p>
+        </div>
       </div>
-      <div class="actions">
-        <button id="connectBtn" class="primary">连接设备</button>
-        <button id="disconnectBtn">断开</button>
-      </div>
-    </header>
+    </section>
 
     <section class="runtime-bar" aria-label="运行环境">
       <div class="runtime-item">
@@ -58,17 +104,17 @@
         <strong id="runtimeSecurity">--</strong>
       </div>
       <div class="runtime-item">
-        <span>网页蓝牙</span>
+        <span id="runtimeBluetoothLabel">网页蓝牙</span>
         <strong id="runtimeBluetooth">--</strong>
       </div>
       <div class="runtime-item">
-        <span>蓝牙适配器</span>
+        <span id="runtimeAdapterLabel">蓝牙适配器</span>
         <strong id="runtimeAdapter">本机蓝牙</strong>
       </div>
     </section>
 
     <section class="grid">
-      <section class="panel status-panel">
+      <section class="panel status-panel" data-ble-only>
         <div class="panel-head">
           <h2>状态</h2>
           <button id="refreshBtn" class="icon-button" title="刷新状态">↻</button>
@@ -98,7 +144,7 @@
         </div>
       </section>
 
-      <section class="panel config-panel">
+      <section class="panel config-panel" data-ble-only>
         <div class="panel-head">
           <h2>参数</h2>
           <button id="readConfigBtn">读取</button>
@@ -129,7 +175,7 @@
         </div>
       </section>
 
-      <section class="panel profile-panel">
+      <section class="panel profile-panel" data-ble-only>
         <div class="panel-head">
           <h2>ASC 配置档</h2>
           <button id="applyProfileBtn">应用配置档</button>
@@ -309,7 +355,7 @@
                     <option value="14">0xE：1.333x（低噪声档）</option><option value="15">0xF：2x（低噪声档）</option>
                   </select>
                 </label>
-                <label>阈值电压 VTH（mV，bits 15:8）<input data-channel-id="VthMv" type="number" min="8" max="2048" step="8" value="8"></label>
+                <label>阈值电压 VTH（mV，bits 15:8）<input data-channel-id="VthMv" type="number" min="0" max="2040" step="8" value="0"></label>
                 <label>特征模式（FEAT_SEL，bit 0）
                   <select data-channel-id="FeatSel"><option value="0" selected>脉冲时间戳</option><option value="1">窗口内周期均值</option></select>
                 </label>
@@ -549,7 +595,7 @@
         </div>
       </section>
 
-      <section class="panel sample-panel">
+      <section class="panel sample-panel" data-ble-only>
         <div class="panel-head">
           <h2>采样</h2>
           <div class="sample-actions">
@@ -567,7 +613,7 @@
         </div>
       </section>
 
-      <section class="panel ota-panel">
+      <section class="panel ota-panel" data-ble-only>
         <div class="panel-head">
           <h2>OTA</h2>
           <button id="imageStateBtn">镜像状态</button>
@@ -598,6 +644,7 @@
     </section>
   </main>
 
-  <script src="./app.js?v=20260815-four-channel-pll-output"></script>
+  <script src="./usb_transport.js?v=20261207-webusb"></script>
+  <script src="./app.js?v=20261207-webusb"></script>
 </body>
 </html>

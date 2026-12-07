@@ -1,6 +1,6 @@
 'use strict';
 
-const WEB_CONSOLE_BUILD = '20260815-four-channel-pll-output';
+const WEB_CONSOLE_BUILD = '20261207-webusb';
 
 const UUIDS = {
   ascService: '41534300-7a6d-4ef9-9c6b-5c5940000001',
@@ -98,8 +98,8 @@ const CHANNEL_REGISTERS = Object.freeze(Array.from({ length: CHANNEL_COUNT }, (_
 }));
 
 const CHANNEL_VTH = Object.freeze({
-  minimumMillivolts: 8,
-  maximumMillivolts: 2048,
+  minimumMillivolts: 0,
+  maximumMillivolts: 2040,
   stepMillivolts: 8,
 });
 
@@ -140,6 +140,7 @@ const POWER_LEVELS = Object.freeze([
 
 const ASC_REG_TEST_PRESETS = {
   basic: [0x00, 0x08, 0x10, 0x11, 0x12, 0x13, 0x20, 0x21],
+  usb: [0x00, 0x02, 0x04, 0x06, 0x0e, 0x16, 0x1e, 0x26, 0x38, 0x3a],
 };
 
 const SMP = {
@@ -167,6 +168,11 @@ const SMP_RC_NAMES = {
 };
 
 const state = {
+  transport: 'bluetooth',
+  connected: false,
+  busy: false,
+  usb: null,
+  usbAddress: 0x78,
   device: null,
   server: null,
   chars: {},
@@ -214,6 +220,46 @@ const ctx = canvas.getContext('2d');
 
 const LANGUAGE_STORAGE_KEY = 'sivy-asc-console-language';
 const LANGUAGE_TEXT_EN = Object.freeze({
+  '设备连接': 'Device connection',
+  'Windows 首次使用安装一次驱动，之后直接在网页连接。': 'Install the Windows driver once, then connect directly from the page.',
+  '安装 USB 驱动': 'Install USB driver',
+  '插入 USB 适配器，下载并运行驱动安装程序。': 'Plug in the USB adapter, download and run the driver installer.',
+  '允许 Windows 管理员确认，安装程序会自动识别并配置 IIC 接口。': 'Allow the Windows administrator prompt. The installer automatically detects and configures the I2C interface.',
+  '安装成功后回到网页，点击“连接设备”并选择 CH347。': 'After installation, return to the page, click Connect device and select CH347.',
+  '使用桌面 Chrome 或 Edge，通过 HTTPS 打开网页，点击“连接设备”选择 CH347。': 'Open the HTTPS page in desktop Chrome or Edge, then click Connect device and select CH347.',
+  'Windows 首次使用需为 CH347 的 IIC 接口安装 WinUSB 驱动。': 'On Windows, install WinUSB for the CH347 I2C interface before first use.',
+  '下载驱动安装工具': 'Download driver installer',
+  '驱动安装详情': 'Driver installation details',
+  '首次安装指引': 'First-time installation',
+  '打开 Zadig，在 Options 中选择 List All Devices。': 'Open Zadig and choose Options → List All Devices.',
+  '选择 CH347 的 SPI/I2C/JTAG 接口，核对 USB ID': 'Select the CH347 SPI/I2C/JTAG interface and verify USB ID',
+  '和接口': 'and interface',
+  '驱动选择 WinUSB，点击 Install Driver 或 Replace Driver 完成安装。': 'Choose WinUSB, then click Install Driver or Replace Driver.',
+  '本次安装目标为': 'Install the driver for',
+  '分别对应 RS-485 和 UART。': 'are the RS-485 and UART interfaces.',
+  '如需切回官方软件的 IIC 功能，请为同一接口恢复 WCH 驱动。': 'To use I2C in the vendor application again, restore the WCH driver for the same interface.',
+  '等待选择 USB 设备': 'Waiting for USB device selection',
+  '请选择 USB 设备…': 'Select a USB device…',
+  '点击连接设备，在浏览器弹窗中选择 CH347。': 'Click Connect device and select CH347 in the browser picker.',
+  '下载 CH347 驱动': 'Download CH347 driver',
+  '通信连接': 'Device connection',
+  '通信方式': 'Connection method',
+  '蓝牙': 'Bluetooth',
+  'USB-IIC': 'USB-I2C',
+  'USB 设备': 'USB device',
+  'IIC 地址（7 位）': 'I2C address (7-bit)',
+  'IIC 速率': 'I2C speed',
+  '下载 Windows 驱动': 'Download Windows driver',
+  'USB 适配器': 'USB adapter',
+  '尚未连接 USB 设备': 'USB device is disconnected',
+  '正在连接 USB 设备…': 'Connecting to USB device…',
+  'USB 设备已连接': 'USB device connected',
+  'USB 设备已断开': 'USB device disconnected',
+  '未找到 USB 适配器，请检查驱动和 USB 连接。': 'No USB adapter found. Check the driver and USB connection.',
+  'USB 模式下请用评估板 Type-C 供电，BSL=0，VOUT_SEL=3.3V。': 'In USB mode, power the evaluation board via Type-C. Set BSL=0 and VOUT_SEL=3.3V.',
+  '当前操作正在执行，请等待完成。': 'An operation is running. Wait until it finishes.',
+  '正在通过 USB 读取寄存器…': 'Reading registers over USB…',
+  'USB 连接已失效，请重新连接设备。': 'USB connection lost. Reconnect the device.',
   'Sivy ASC 寄存器控制台': 'Sivy ASC Register Console',
   'Sivy ASC 寄存器位域配置': 'Sivy ASC Register Bitfield Configuration',
   'ASC 寄存器控制台': 'ASC Register Console',
@@ -330,6 +376,7 @@ const LANGUAGE_TEXT_EN = Object.freeze({
 });
 
 const LANGUAGE_FRAGMENT_EN = Object.freeze([
+  ['恢复未确认', 'Restore unconfirmed'],
   ['正在读取频率相关寄存器并反解位域', 'Reading frequency-related registers and decoding bitfields'],
   ['正在按安全顺序写入时钟与频率位域', 'Writing clock and frequency bitfields in source-safe order'],
   ['全部频率相关寄存器均已写入并回读校验通过。', 'All frequency-related registers passed write and readback verification.'],
@@ -551,8 +598,17 @@ function log(message) {
 }
 
 function setConnected(connected) {
+  state.connected = connected;
   $('connectionDot').classList.toggle('connected', connected);
-  $('connectionText').textContent = connected ? '已连接' : '未连接';
+  $('connectionText').textContent = connected
+    ? (state.transport === 'usb' ? `USB · ${hex(state.usbAddress, 2)}` : '已连接')
+    : '未连接';
+  updateConnectionControls();
+}
+
+function updateConnectionControls() {
+  const usbMode = state.transport === 'usb';
+  const testRunning = state.sivyTestActiveSeq !== null;
   const alwaysEnabled = new Set([
     'clearLogBtn',
     'ascTestClearBtn',
@@ -565,11 +621,103 @@ function setConnected(connected) {
     'powerExportBtn',
   ]);
   for (const button of document.querySelectorAll('button')) {
-    if (button.id !== 'connectBtn') {
-      button.disabled = !connected && !alwaysEnabled.has(button.id);
-    }
+    const localAction = alwaysEnabled.has(button.id) || /(?:ClearBtn|ExportBtn)$/.test(button.id);
+    const bleOnly = usbMode && !!button.closest('[data-ble-only]');
+    button.disabled = bleOnly || state.busy || (testRunning && !localAction) || (!state.connected && !localAction);
   }
-  $('connectBtn').disabled = connected || !state.bluetoothReady;
+  const supported = usbMode ? window.isSecureContext && !!navigator.usb : state.bluetoothReady;
+  $('connectBtn').disabled = state.busy || state.connected || !supported;
+  $('disconnectBtn').disabled = state.busy || !state.connected;
+  $('transportMode').disabled = state.busy || testRunning;
+  for (const element of document.querySelectorAll('#usbSettings input, #usbSettings select')) {
+    element.disabled = state.busy || state.connected;
+  }
+  $('deviceFilterMode').disabled = state.busy || state.connected;
+  $('deviceNamePrefix').disabled = state.busy || state.connected;
+}
+
+function setUsbStatus(message, level = 'idle') {
+  $('usbConnectionStatus').textContent = message;
+  $('usbConnectionStatus').dataset.level = level;
+}
+
+function updateTransportUi() {
+  const usbMode = state.transport === 'usb';
+  document.body.dataset.transport = state.transport;
+  $('bluetoothSettings').hidden = usbMode;
+  $('usbSettings').hidden = !usbMode;
+  for (const panel of document.querySelectorAll('[data-ble-only]')) panel.hidden = usbMode;
+  for (const id of ['ascTestPowerOn', 'frequencyPowerOn', 'powerControlPowerOn',
+    ...Array.from({ length: CHANNEL_COUNT }, (_, channel) => channelElementId(channel, 'PowerOn'))]) {
+    $(id).closest('label').hidden = usbMode;
+  }
+  for (const option of $('regTarget').options) option.disabled = usbMode && option.value !== '1';
+  for (const option of $('regWidth').options) option.disabled = usbMode && option.value !== '2';
+  $('ascTestPreset').querySelector('option[value="profile"]').disabled = usbMode;
+  if (usbMode) {
+    $('regTarget').value = '1';
+    $('regWidth').value = '2';
+    if ($('ascTestPreset').value === 'profile') $('ascTestPreset').value = 'basic';
+    setUsbStatus('点击连接设备，在浏览器弹窗中选择 CH347。');
+  }
+  if ($('ascTestPreset').value === 'basic') setAscPreset('basic');
+  $('runtimeBluetoothLabel').textContent = usbMode ? 'WebUSB' : '网页蓝牙';
+  $('runtimeAdapterLabel').textContent = usbMode ? 'USB 适配器' : '蓝牙适配器';
+  updateConnectionControls();
+}
+
+async function changeTransport() {
+  const next = $('transportMode').value;
+  if (next === state.transport) return;
+  try {
+    await disconnect();
+  } finally {
+    state.transport = next;
+    setConnected(false);
+    updateTransportUi();
+    updateRuntimeEnvironment();
+    clearSivyTestResults();
+    $('regResult').textContent = 'REG_RSP --';
+  }
+}
+
+async function connectUsb() {
+  if (!window.isSecureContext || !navigator.usb) {
+    throw new Error('WebUSB requires desktop Chrome or Edge on an HTTPS or localhost page.');
+  }
+  const address = parseNumberStrict($('usbI2cAddress').value);
+  const speedKhz = Number($('usbI2cSpeed').value);
+  if (!Number.isInteger(address) || address < 0x78 || address > 0x7f) {
+    throw new Error('ASC I2C address must be 0x78–0x7F');
+  }
+  const client = new UsbI2cTransport({ onDisconnect: () => {
+    if (state.usb !== client) return;
+    setConnected(false);
+    setUsbStatus('USB 设备已断开', 'fail');
+    setRuntimeItem('runtimeAdapter', '尚未连接 USB 设备', 'warn');
+  } });
+  setUsbStatus('请选择 USB 设备…', 'running');
+  try {
+    const result = await client.connect({ address, speedKhz });
+    state.usb = client;
+    state.usbAddress = address;
+    setConnected(true);
+    setUsbStatus(`USB-IIC connected · ${hex(address, 2)} · ${speedKhz} kHz`, 'pass');
+    setRuntimeItem('runtimeBluetooth', '可用');
+    setRuntimeItem('runtimeAdapter', result.deviceName || 'CH347F');
+    log(`WebUSB connected: ${hex(address, 2)}, ${speedKhz} kHz`);
+  } catch (error) {
+    setConnected(false);
+    setUsbStatus(error.message, 'fail');
+    throw error;
+  }
+}
+
+function validateUsbRegisterRequest(req) {
+  if (req.target !== 1 || req.width !== 2) throw new Error('USB-I2C uses the ASC target and 16-bit register data');
+  const defined = SIVY_REGISTER_EXPECTED.has(req.addr) || req.addr === 0x08;
+  if (!defined) throw new Error(`Undefined ASC register: ${hex(req.addr, 2)}`);
+  if (req.addr === 0x08 && req.op !== REG.WRITE) throw new Error('GLB_RST[0x08] is write-only. Use an explicit reset write.');
 }
 
 function setRuntimeItem(id, value, level = 'ok') {
@@ -607,13 +755,21 @@ function updateRuntimeEnvironment() {
   const secure = window.isSecureContext === true;
   const hasBluetooth = !!navigator.bluetooth;
   const origin = runtimeOriginLabel();
-  const insecureHttp = location.protocol === 'http:' && origin !== 'localhost';
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+  const insecureHttp = location.protocol === 'http:' && !loopback;
   const localFile = location.protocol === 'file:';
   const platform = detectClientPlatform();
 
   state.bluetoothReady = secure && hasBluetooth && !localFile;
   setRuntimeItem('runtimeOrigin', origin, insecureHttp || localFile ? 'warn' : 'ok');
   setRuntimeItem('runtimeSecurity', secure && !localFile ? '可用' : '不可用', secure && !localFile ? 'ok' : 'error');
+  if (state.transport === 'usb') {
+    const available = secure && !!navigator.usb && !localFile;
+    setRuntimeItem('runtimeBluetooth', available ? '可用' : '不可用', available ? 'ok' : 'error');
+    setRuntimeItem('runtimeAdapter', state.connected ? `CH347 · ${hex(state.usbAddress, 2)}` : '尚未连接 USB 设备', state.connected ? 'ok' : 'warn');
+    if (!available) setUsbStatus('WebUSB requires desktop Chrome or Edge on an HTTPS or localhost page.', 'fail');
+    return;
+  }
   setRuntimeItem('runtimeBluetooth', hasBluetooth ? '可用' : '不可用', hasBluetooth ? 'ok' : 'error');
   setRuntimeItem(
     'runtimeAdapter',
@@ -997,6 +1153,7 @@ function updateStatus(status) {
 }
 
 async function connect() {
+  if (state.transport === 'usb') return connectUsb();
   if (!state.bluetoothReady) {
     throw new Error('网页蓝牙需要使用桌面版 Chrome/Edge 的 HTTPS 或本地主机页面');
   }
@@ -1026,64 +1183,73 @@ async function connect() {
 
   state.device = device;
   state.server = server;
-  state.chars.status = await ascService.getCharacteristic(UUIDS.status);
-  state.chars.config = await ascService.getCharacteristic(UUIDS.config);
-  state.chars.ctrl = await ascService.getCharacteristic(UUIDS.ctrl);
-  state.chars.regReq = await ascService.getCharacteristic(UUIDS.regReq);
-  state.chars.regRsp = await ascService.getCharacteristic(UUIDS.regRsp);
-  state.chars.sivyTestCtrl = await ascService.getCharacteristic(UUIDS.sivyTestCtrl);
-  state.chars.sivyTestResult = await ascService.getCharacteristic(UUIDS.sivyTestResult);
-  state.chars.adcData = await ascService.getCharacteristic(UUIDS.adcData);
-
-  await state.chars.status.startNotifications();
-  state.chars.status.addEventListener('characteristicvaluechanged', (event) => {
-    updateStatus(parseStatus(event.target.value));
-  });
-
-  await state.chars.adcData.startNotifications();
-  state.chars.adcData.addEventListener('characteristicvaluechanged', (event) => {
-    const sample = parseSample(event.target.value);
-    state.samples.push(sample);
-    if (state.samples.length > 480) state.samples.shift();
-    $('sampleCount').textContent = `${state.samples.length} 个采样`;
-    $('latestSample').textContent = describeSample(sample);
-    drawSamples();
-  });
-
-  await state.chars.regRsp.startNotifications();
-  state.chars.regRsp.addEventListener('characteristicvaluechanged', (event) => {
-    onRegRsp(parseRegRsp(event.target.value));
-  });
-
-  await state.chars.sivyTestResult.startNotifications();
-  state.chars.sivyTestResult.addEventListener('characteristicvaluechanged', (event) => {
-    onSivyTestResult(parseSivyTestResult(event.target.value));
-  });
-
   try {
-    const smpService = await server.getPrimaryService(UUIDS.smpService);
-    const smpChar = await smpService.getCharacteristic(UUIDS.smpChar);
-    state.smp = new SmpClient(smpChar);
-    await state.smp.init();
-    log('SMP OTA 服务已就绪');
-  } catch (error) {
-    state.smp = null;
-    log(`SMP OTA 不可用：${error.message}`);
-  }
+    state.chars.status = await ascService.getCharacteristic(UUIDS.status);
+    state.chars.config = await ascService.getCharacteristic(UUIDS.config);
+    state.chars.ctrl = await ascService.getCharacteristic(UUIDS.ctrl);
+    state.chars.regReq = await ascService.getCharacteristic(UUIDS.regReq);
+    state.chars.regRsp = await ascService.getCharacteristic(UUIDS.regRsp);
+    state.chars.sivyTestCtrl = await ascService.getCharacteristic(UUIDS.sivyTestCtrl);
+    state.chars.sivyTestResult = await ascService.getCharacteristic(UUIDS.sivyTestResult);
+    state.chars.adcData = await ascService.getCharacteristic(UUIDS.adcData);
 
-  setConnected(true);
-  log(`已连接到 ${device.name || device.id || '未命名蓝牙设备'}`);
-  await readConfig();
-  await readStatus();
+    await state.chars.status.startNotifications();
+    state.chars.status.addEventListener('characteristicvaluechanged', (event) => {
+      updateStatus(parseStatus(event.target.value));
+    });
+
+    await state.chars.adcData.startNotifications();
+    state.chars.adcData.addEventListener('characteristicvaluechanged', (event) => {
+      const sample = parseSample(event.target.value);
+      state.samples.push(sample);
+      if (state.samples.length > 480) state.samples.shift();
+      $('sampleCount').textContent = `${state.samples.length} 个采样`;
+      $('latestSample').textContent = describeSample(sample);
+      drawSamples();
+    });
+
+    await state.chars.regRsp.startNotifications();
+    state.chars.regRsp.addEventListener('characteristicvaluechanged', (event) => {
+      onRegRsp(parseRegRsp(event.target.value));
+    });
+
+    await state.chars.sivyTestResult.startNotifications();
+    state.chars.sivyTestResult.addEventListener('characteristicvaluechanged', (event) => {
+      onSivyTestResult(parseSivyTestResult(event.target.value));
+    });
+
+    try {
+      const smpService = await server.getPrimaryService(UUIDS.smpService);
+      const smpChar = await smpService.getCharacteristic(UUIDS.smpChar);
+      state.smp = new SmpClient(smpChar);
+      await state.smp.init();
+      log('SMP OTA 服务已就绪');
+    } catch (error) {
+      state.smp?.close(error);
+      state.smp = null;
+      log(`SMP OTA 不可用：${error.message}`);
+    }
+
+    setConnected(true);
+    log(`已连接到 ${device.name || device.id || '未命名蓝牙设备'}`);
+    await readConfig();
+    await readStatus();
+  } catch (error) {
+    if (device.gatt.connected) device.gatt.disconnect();
+    if (state.server) onDisconnected();
+    throw error;
+  }
 }
 
 function onDisconnected() {
-  setConnected(false);
+  if (state.transport === 'bluetooth') setConnected(false);
   state.server = null;
   state.chars = {};
+  state.smp?.close(new Error('设备已断开连接'));
   state.smp = null;
   state.sivyTestActiveSeq = null;
   for (const pending of state.pendingReg.values()) {
+    clearTimeout(pending.timer);
     pending.reject(new Error('设备已断开连接'));
   }
   state.pendingReg.clear();
@@ -1091,12 +1257,24 @@ function onDisconnected() {
 }
 
 async function disconnect() {
+  if (state.transport === 'usb') {
+    try {
+      if (state.usb) await state.usb.disconnect();
+    } finally {
+      state.usb = null;
+      setConnected(false);
+      setUsbStatus('USB 设备已断开');
+    }
+    return;
+  }
   if (state.device?.gatt?.connected) {
     state.device.gatt.disconnect();
   }
+  setConnected(false);
 }
 
 async function readStatus() {
+  if (state.transport === 'usb') return;
   const value = await state.chars.status.readValue();
   updateStatus(parseStatus(value));
   log('已读取状态');
@@ -1126,6 +1304,7 @@ function packCtrl(opcode, arg0 = 0, arg1 = 0) {
 }
 
 async function ctrl(opcode, arg0 = 0, arg1 = 0) {
+  if (state.transport === 'usb') throw new Error('This control requires the Bluetooth controller');
   await state.chars.ctrl.writeValueWithResponse(packCtrl(opcode, arg0, arg1));
   await delay(80);
   await readStatus();
@@ -1291,6 +1470,7 @@ function onSivyTestResult(result) {
       passed ? 'pass' : 'fail',
     );
     state.sivyTestActiveSeq = null;
+    updateConnectionControls();
     log(`Sivy I2C 测试完成：${status}，匹配=${result.matchCount}，不匹配=${result.mismatchCount}，I2C 错误=${result.ioErrorCount}`);
     void readStatus().catch((error) => log(`Sivy 测试后刷新状态失败：${error.message}`));
     return;
@@ -1320,6 +1500,17 @@ async function startSivyTest(opcode) {
   const seq = state.sivyTestSeq++ & 0xff;
   clearSivyTestResults();
   state.sivyTestActiveSeq = seq;
+  if (state.transport === 'usb') {
+    setSivyTestSummary('正在通过 USB 读取寄存器…', 'running');
+    try {
+      await runUsbSivyTest(opcode, seq);
+    } catch (error) {
+      state.sivyTestActiveSeq = null;
+      setSivyTestSummary(error.message, 'fail');
+      throw error;
+    }
+    return;
+  }
   setSivyTestSummary('固件正在执行测试并回传结果…', 'running');
 
   try {
@@ -1331,6 +1522,45 @@ async function startSivyTest(opcode) {
   }
 
   log(`Sivy I2C 测试已开始：序号=${seq}，操作码=${hex(opcode, 2)}`);
+}
+
+async function runUsbSivyTest(opcode, seq) {
+  const entries = opcode === SIVY_TEST.SNAPSHOT
+    ? [...SIVY_REGISTER_EXPECTED.entries()]
+    : [[0x38, 0x36db]];
+  let matchCount = 0;
+  let mismatchCount = 0;
+  for (const [index, [addr, expected]] of entries.entries()) {
+    let response;
+    try {
+      if (opcode === SIVY_TEST.SELECTED_INIT_WRITE) {
+        const written = await sendRegReq({ target: 1, op: REG.WRITE, width: 2, addr, value: expected, mask: 0xffff });
+        if (written.status !== REG.OK) throw new Error('USB register write failed');
+      }
+      response = await sendRegReq({ target: 1, op: REG.READ, width: 2, addr, value: 0, mask: 0xffff });
+      if (response.status !== REG.OK) throw new Error('USB register read failed');
+    } catch (error) {
+      appendSivyTestResult({
+        seq, type: SIVY_TEST.RESULT_REGISTER, status: SIVY_TEST.IO_ERROR,
+        index: index + 1, reg: addr, expected, actual: 0,
+        matchCount, mismatchCount, ioErrorCount: 1,
+      });
+      throw error;
+    }
+    if (response.value === expected) matchCount += 1;
+    else mismatchCount += 1;
+    onSivyTestResult({
+      seq, type: opcode === SIVY_TEST.SNAPSHOT ? SIVY_TEST.RESULT_REGISTER : SIVY_TEST.RESULT_INIT_WRITE,
+      status: response.value === expected ? SIVY_TEST.PASS : SIVY_TEST.MISMATCH,
+      index: index + 1, reg: addr, expected, actual: response.value,
+      matchCount, mismatchCount, ioErrorCount: 0,
+    });
+  }
+  onSivyTestResult({
+    seq, type: SIVY_TEST.RESULT_SUMMARY,
+    status: mismatchCount ? SIVY_TEST.MISMATCH : SIVY_TEST.PASS,
+    matchCount, mismatchCount, ioErrorCount: 0,
+  });
 }
 
 async function runSivySnapshot() {
@@ -1393,6 +1623,19 @@ function packRegReqPacket(req, seq) {
 }
 
 function packRegReq(op) {
+  if (state.transport === 'usb') {
+    const request = {
+      target: Number($('regTarget').value), op, width: Number($('regWidth').value),
+      addr: parseNumberStrict($('regAddr').value),
+      value: op === REG.READ ? 0 : parseNumberStrict($('regValue').value),
+      mask: op === REG.UPDATE_BITS ? parseNumberStrict($('regMask').value) : 0xffff,
+    };
+    for (const key of ['value', 'mask']) {
+      if (request[key] < 0 || request[key] > 0xffff) throw new Error(`${key} must be a 16-bit unsigned integer`);
+    }
+    validateUsbRegisterRequest(request);
+    return request;
+  }
   return {
     target: parseNumber($('regTarget').value) & 0xff,
     op,
@@ -1405,6 +1648,22 @@ function packRegReq(op) {
 
 async function sendRegReq(req, timeoutMs = 3000) {
   const seq = state.regSeq++ & 0xff;
+  if (state.transport === 'usb') {
+    validateUsbRegisterRequest(req);
+    if (!state.usb?.connected) throw new Error('USB 连接已失效，请重新连接设备。');
+    try {
+      const response = await state.usb.register(req);
+      const result = { ...response, seq };
+      $('regResult').textContent = formatRegRsp(result);
+      return result;
+    } catch (error) {
+      if (!state.usb.connected) {
+        setConnected(false);
+        setUsbStatus(error.message, 'fail');
+      }
+      throw error;
+    }
+  }
   const buffer = packRegReqPacket(req, seq);
   const response = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -1431,6 +1690,14 @@ async function regCommand(op) {
   const rsp = await sendRegReq(packRegReq(op));
   if (rsp.status !== REG.OK) {
     throw new Error(`寄存器操作失败：${regStatusName(rsp.status)}`);
+  }
+  if (state.transport === 'usb' && op !== REG.READ && rsp.addr !== 0x08) {
+    const readback = await sendRegReq({ target: 1, op: REG.READ, width: 2, addr: rsp.addr, value: 0, mask: 0xffff });
+    const mask = op === REG.UPDATE_BITS ? rsp.mask : 0xffff;
+    if (readback.status !== REG.OK || (readback.value & mask) !== (rsp.value & mask)) {
+      throw new Error(`USB write readback mismatch at ${hex(rsp.addr, 2)}: expected ${hex(rsp.value, 4)}, read ${hex(readback.value, 4)}`);
+    }
+    log(`USB write verified: ${hex(rsp.addr, 2)} = ${hex(readback.value, 4)}`);
   }
   await readStatus();
   return rsp;
@@ -1470,11 +1737,11 @@ function channelVthCodeFromMillivolts(channel) {
       || millivolts % stepMillivolts !== 0) {
     throw new Error(`${id} 必须是 ${minimumMillivolts} 到 ${maximumMillivolts} mV 之间、步进 ${stepMillivolts} mV 的整数`);
   }
-  return (millivolts / stepMillivolts) - 1;
+  return millivolts / stepMillivolts;
 }
 
 function channelVthMillivoltsFromCode(code) {
-  return (code + 1) * CHANNEL_VTH.stepMillivolts;
+  return code * CHANNEL_VTH.stepMillivolts;
 }
 
 function getChannelRegisterPlan(channel) {
@@ -1556,6 +1823,7 @@ function appendChannelResult(channel, row) {
 }
 
 async function maybePowerOnForChannel(channel) {
+  if (state.transport === 'usb') return;
   if ($(channelElementId(channel, 'PowerOn')).checked) {
     await ctrl(CTRL.POWER_ON);
   }
@@ -1893,6 +2161,7 @@ function appendFrequencyResult(row) {
 }
 
 async function maybePowerOnForFrequencyControl() {
+  if (state.transport === 'usb') return;
   if ($('frequencyPowerOn').checked) {
     await ctrl(CTRL.POWER_ON);
   }
@@ -2138,6 +2407,7 @@ function appendPowerResult(row) {
 }
 
 async function maybePowerOnForPowerControl() {
+  if (state.transport === 'usb') return;
   if ($('powerControlPowerOn').checked) {
     await ctrl(CTRL.POWER_ON);
   }
@@ -2260,7 +2530,8 @@ function exportPowerResults() {
 
 function setAscPreset(preset) {
   if (preset === 'basic') {
-    $('ascTestReadList').value = ASC_REG_TEST_PRESETS.basic.map((reg) => hex(reg, 2)).join(', ');
+    const registers = state.transport === 'usb' ? ASC_REG_TEST_PRESETS.usb : ASC_REG_TEST_PRESETS.basic;
+    $('ascTestReadList').value = registers.map((reg) => hex(reg, 2)).join(', ');
     return;
   }
 
@@ -2321,6 +2592,7 @@ function appendAscRspResult(step, op, addr, rsp, expected = '', note = '') {
 }
 
 async function maybePowerOnForAscTest() {
+  if (state.transport === 'usb') return;
   if ($('ascTestPowerOn').checked) {
     await ctrl(CTRL.POWER_ON);
   }
@@ -2331,6 +2603,9 @@ async function runAscRegisterReadSuite({ clear = true } = {}) {
   await maybePowerOnForAscTest();
 
   const regs = parseRegisterList($('ascTestReadList').value);
+  if (state.transport === 'usb') {
+    for (const addr of regs) validateUsbRegisterRequest({ target: 1, width: 2, addr, op: REG.READ });
+  }
   log(`ASC 寄存器读取测试：${regs.length} 个寄存器`);
 
   for (const addr of regs) {
@@ -2377,6 +2652,7 @@ async function runAscRegisterWriteVerify({ clear = true } = {}) {
   let original = 0;
   let originalKnown = false;
   let wrote = false;
+  let operationError = null;
 
   log(`ASC 寄存器写入校验：地址=${hex(addr, 2)} 掩码=${hex(mask, 4)} 数值=${hex(testValue, 4)}`);
 
@@ -2427,37 +2703,49 @@ async function runAscRegisterWriteVerify({ clear = true } = {}) {
       note: pass ? '掩码位匹配' : '掩码位不匹配',
       pass,
     });
+  } catch (error) {
+    operationError = error;
+    throw error;
   } finally {
     if (originalKnown && wrote) {
-      const restoreRsp = await sendRegReq({
-        target: 1,
-        op: REG.UPDATE_BITS,
-        width: 2,
-        addr,
-        value: original,
-        mask,
-      });
-      appendAscRspResult('恢复', '恢复原值', addr, restoreRsp, hex(original, 4));
+      try {
+        const restoreRsp = await sendRegReq({
+          target: 1,
+          op: REG.UPDATE_BITS,
+          width: 2,
+          addr,
+          value: original,
+          mask,
+        });
+        appendAscRspResult('恢复', '恢复原值', addr, restoreRsp, hex(original, 4));
 
-      const finalRsp = await sendRegReq({
-        target: 1,
-        op: REG.READ,
-        width: 2,
-        addr,
-        value: 0,
-        mask: 0xffff,
-      });
-      const restored = finalRsp.status === REG.OK && ((finalRsp.value & mask) === (original & mask));
-      appendAscTestResult({
-        step: '恢复',
-        op: '回读',
-        addr: hex(addr, 2),
-        expected: hex(original, 4),
-        actual: finalRsp.status === REG.OK ? hex(finalRsp.value, 4) : '--',
-        status: restored ? '正常' : regStatusName(finalRsp.status),
-        note: restored ? '掩码位已恢复' : '恢复值不匹配',
-        pass: restored,
-      });
+        const finalRsp = await sendRegReq({
+          target: 1,
+          op: REG.READ,
+          width: 2,
+          addr,
+          value: 0,
+          mask: 0xffff,
+        });
+        const restored = finalRsp.status === REG.OK && ((finalRsp.value & mask) === (original & mask));
+        appendAscTestResult({
+          step: '恢复',
+          op: '回读',
+          addr: hex(addr, 2),
+          expected: hex(original, 4),
+          actual: finalRsp.status === REG.OK ? hex(finalRsp.value, 4) : '--',
+          status: restored ? '正常' : regStatusName(finalRsp.status),
+          note: restored ? '掩码位已恢复' : '恢复值不匹配',
+          pass: restored,
+        });
+      } catch (error) {
+        appendAscTestResult({
+          step: '恢复', op: '回读', addr: hex(addr, 2), expected: hex(original, 4),
+          actual: '--', status: '恢复未确认', note: error.message, pass: false,
+        });
+        log(`Restore unconfirmed at ${hex(addr, 2)}. The test value may still be applied. ${error.message}`);
+        if (!operationError) throw error;
+      }
     }
     await readStatus();
   }
@@ -2734,13 +3022,24 @@ class SmpClient {
     this.seq = 0;
     this.pending = new Map();
     this.rx = new Uint8Array();
+    this.closed = false;
+    this.notificationHandler = (event) => {
+      const value = event.target.value;
+      this.onNotify(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+    };
   }
 
   async init() {
     await this.characteristic.startNotifications();
-    this.characteristic.addEventListener('characteristicvaluechanged', (event) => {
-      this.onNotify(new Uint8Array(event.target.value.buffer.slice(0)));
-    });
+    this.characteristic.addEventListener('characteristicvaluechanged', this.notificationHandler);
+  }
+
+  close(error = new Error('设备已断开连接')) {
+    this.closed = true;
+    this.characteristic.removeEventListener('characteristicvaluechanged', this.notificationHandler);
+    for (const pending of this.pending.values()) pending.reject(error);
+    this.pending.clear();
+    this.rx = new Uint8Array();
   }
 
   onNotify(chunk) {
@@ -2770,6 +3069,7 @@ class SmpClient {
   }
 
   async command(group, id, op, body = {}, timeoutMs = 12000) {
+    if (this.closed) throw new Error('设备已断开连接');
     const seq = this.seq++ & 0xff;
     const payload = cborEncode(body);
     const packet = new Uint8Array(8 + payload.length);
@@ -2800,10 +3100,21 @@ class SmpClient {
       });
     });
 
-    if (this.characteristic.properties.writeWithoutResponse) {
-      await this.characteristic.writeValueWithoutResponse(packet);
-    } else {
-      await this.characteristic.writeValueWithResponse(packet);
+    // A disconnect can reject the notification while the GATT write is pending.
+    void response.catch(() => {});
+    try {
+      if (this.characteristic.properties.writeWithoutResponse) {
+        await this.characteristic.writeValueWithoutResponse(packet);
+      } else {
+        await this.characteristic.writeValueWithResponse(packet);
+      }
+    } catch (error) {
+      const pending = this.pending.get(seq);
+      if (pending) {
+        this.pending.delete(seq);
+        pending.reject(error);
+      }
+      throw error;
     }
 
     const result = await response;
@@ -3056,8 +3367,8 @@ async function uploadOta() {
       setOtaProgress(offset, image.length, `正在发送分块：${formatBytes(offset)}`);
       await nextFrame();
       const response = await state.smp.command(SMP.GROUP_IMAGE, SMP.IMG_UPLOAD, SMP.OP_WRITE, body, 20000);
-      const nextOffset = Number(response.off ?? (offset + chunk.length));
-      if (!Number.isFinite(nextOffset) || nextOffset <= offset) {
+      const nextOffset = Number(response.off);
+      if (!Number.isInteger(nextOffset) || nextOffset <= offset || nextOffset > offset + chunk.length) {
         throw new Error(`SMP 上传偏移量无效：${response.off}`);
       }
 
@@ -3154,9 +3465,11 @@ function bindUi() {
   ensureProfileEntries();
   updateDeviceFilterUi();
   updateRuntimeEnvironment();
+  updateTransportUi();
   setConnected(false);
   log(`网页测试控制台版本 ${WEB_CONSOLE_BUILD}`);
   $('deviceFilterMode').addEventListener('change', updateDeviceFilterUi);
+  $('transportMode').addEventListener('change', () => run(changeTransport));
   $('connectBtn').addEventListener('click', () => run(connect));
   $('disconnectBtn').addEventListener('click', () => run(disconnect));
   $('refreshBtn').addEventListener('click', () => run(readStatus));
@@ -3267,15 +3580,30 @@ function bindUi() {
     }
   });
   window.addEventListener('resize', drawSamples);
+  window.addEventListener('pagehide', () => {
+    if (state.usb) {
+      void state.usb.disconnect().catch(() => {});
+      setConnected(false);
+    }
+  });
   drawSamples();
   localizeDocumentText();
 }
 
 async function run(task) {
+  if (state.busy || (state.sivyTestActiveSeq !== null && task !== disconnect)) {
+    log('当前操作正在执行，请等待完成。');
+    return;
+  }
+  state.busy = true;
+  updateConnectionControls();
   try {
     await task();
   } catch (error) {
     log(`错误：${webBluetoothHint(error)}`);
+  } finally {
+    state.busy = false;
+    updateConnectionControls();
   }
 }
 
