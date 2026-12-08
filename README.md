@@ -99,6 +99,38 @@ the WCH driver for that interface, so restore it when returning to those tools.
 The original WCH ZIP contains architecture-specific drivers and SDK files. This
 console's one-file installer replaces that manual setup for WebUSB use.
 
+### Write timing and diagnostics
+
+CH347F writes use one I2C transaction carried by two USB command packets:
+`START + address(W) + register`, then, after both ACKs and at least **2 ms**,
+`data MSB + data LSB + STOP`. There is no STOP or repeated START between these
+stages. This provides address-to-data settling for this ASC/CH347F combination.
+Both data bytes remain in the same write transaction, high byte first.
+
+Every physical USB register write is followed by at least **100 ms** of settling
+before readback or another transaction. Bluetooth ASC register requests are also
+serialized, with a 100 ms margin after write responses. The browser cannot change
+the internal timing of firmware-run Bluetooth test/profile commands.
+
+USB writes are verified immediately against the requested bits before a batch
+can continue. A failed transfer sends STOP and closes the connection; writes are
+never automatically retried. Errors include the register and NACK phase
+(address, register byte, high data byte, or low data byte). Explicit reset writes
+are not read back because the reset register is write-only.
+
+On connection, **Check communication and clocks** reads clock registers three
+times to check ACKs, stable readback, enabled clock sources, and the MC divider.
+It does not write clock settings. Clock changes use HSI temporarily, select PLL
+input before programming PLL, and disable HSI only after the main clock handover.
+The UI offers 20/100/400 kHz and optional SCL clock stretching. WCH's documented
+CH347F stretch commands are `AA 15 00` (on) and `AA 16 00` (off).
+
+Configured SCL speed and register-derived clock settings are not waveform or
+PLL-lock measurements. CH347F GPIO6/7 are not SCL/SDA; this console does not
+claim to sample those bus levels or perform unverified GPIO bus recovery.
+If the ASC still NACKs after reconnecting, power-cycle the ASC before further
+writes. A 100 ms margin alone cannot resolve every electrical or chip-state fault.
+
 ### Board connection and register access
 
 Power the ASC evaluation board through Type-C. With power off when changing

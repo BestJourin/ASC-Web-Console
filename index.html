@@ -7,7 +7,7 @@
   <meta http-equiv="Expires" content="0">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sivy ASC Register Console</title>
-  <link rel="stylesheet" href="./styles.css?v=20261207-webusb">
+  <link rel="stylesheet" href="./styles.css?v=20261208-i2c-staged-write">
 </head>
 <body>
   <main class="shell">
@@ -71,6 +71,12 @@
                 <option value="400">400 kHz</option>
               </select>
             </label>
+            <label>SCL 时钟延展
+              <select id="usbSclStretch">
+                <option value="on">开启</option>
+                <option value="off" selected>关闭（默认）</option>
+              </select>
+            </label>
             <p class="usb-browser-hint">使用桌面 Chrome 或 Edge，通过 HTTPS 打开网页，点击“连接设备”选择 CH347。</p>
           </div>
           <div class="usb-setup">
@@ -90,6 +96,11 @@
             <p>如需切回官方软件的 IIC 功能，请为同一接口恢复 WCH 驱动。</p>
           </details>
           <p id="usbConnectionStatus" class="usb-connection-status" role="status" aria-live="polite">等待选择 USB 设备</p>
+          <div class="usb-diagnostics">
+            <button id="usbCheckBtn" class="secondary">检查通信与时钟</button>
+            <span class="hint">寄存器地址与数据之间等待至少 2 ms；写完等待至少 100 ms，再回读校验。</span>
+            <p id="usbDiagnosticStatus" class="hint" role="status" aria-live="polite">连接后自动检查时钟配置；SCL 实际波形需用示波器测量。</p>
+          </div>
         </div>
       </div>
     </section>
@@ -644,7 +655,7 @@
     </section>
   </main>
 
-  <script src="./usb_transport.js?v=20261207-webusb"></script>
-  <script src="./app.js?v=20261207-webusb"></script>
+  <script src="./usb_transport.js?v=20261208-i2c-staged-write"></script>
+  <script src="./app.js?v=20261208-i2c-staged-write"></script>
 </body>
 </html>

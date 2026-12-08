@@ -19,6 +19,12 @@ The inspected npm release was `atiic@1.8.17`, with tarball SHA-1
 `c7afea4da0a758fa96a84297b2efcb42b142e5a1`. The console loads no external
 JavaScript dependency at runtime.
 
+The ASC-specific two-packet write sequence and its 2 ms register-to-data
+settling interval were added after actual-board testing on 2026-12-08. Both
+packets retain one I2C START/STOP transaction; this compatibility timing is not
+a timing requirement inferred from the upstream driver. Validation is recorded
+in `docs/i2c-validation-20261208.md`.
+
 ## atiic license
 
 MIT License

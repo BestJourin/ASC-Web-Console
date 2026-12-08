@@ -6,6 +6,7 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 const { webcrypto } = require('node:crypto');
+const { performance } = require('node:perf_hooks');
 
 const projectRoot = path.resolve(__dirname, '..');
 
@@ -80,6 +81,57 @@ test('USB basic reads exclude undefined addresses and the write-only reset regis
   }
 });
 
+test('ASC clock diagnostics flag disabled dependencies and reserved main-clock dividers', () => {
+  const app = loadApp();
+  const inspect = (glb, pll, hsi) => app.evaluate(`inspectAscClockRegisters(new Map([[2, ${glb}], [4, ${pll}], [6, ${hsi}]]))`);
+  assert.equal(inspect(0, 0, 1).warnings.length, 0);
+  assert.match(inspect(0, 0, 0).warnings.join('; '), /HSI_EN=0/);
+  assert.match(inspect(1, 1, 0).warnings.join('; '), /HSI_EN=0/);
+  assert.match(inspect(0x4001, 0, 0).warnings.join('; '), /PLL_EN=0/);
+  assert.equal(inspect(0x4001, 0x2000, 0).warnings.length, 0);
+  for (const divider of [1, 3, 255]) {
+    assert.match(inspect(divider << 1, 0, 1).warnings.join('; '), /reserved divider/);
+  }
+  for (const divider of [0, 2, 254]) {
+    assert.equal(inspect(divider << 1, 0, 1).warnings.length, 0);
+  }
+});
+
+test('USB communication and clock check performs twelve reads without changing any register', async () => {
+  const app = loadApp();
+  const requests = [];
+  const clocks = new Map([[0, 0x000c], [2, 0], [4, 0x4021], [6, 0x1001]]);
+  app.context.registerStub = async (request) => {
+    requests.push({ ...request });
+    return { ...request, status: 0, value: clocks.get(request.addr) };
+  };
+  app.evaluate(`
+    state.transport = 'usb';
+    state.usb = { connected: true, speedKhz: 100, sclStretch: true, register: registerStub };
+  `);
+  const result = await app.evaluate('checkUsbCommunicationClock()');
+  assert.equal(result.reads, 12);
+  assert.deepEqual(requests.map(({ addr }) => addr), [0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6]);
+  assert.ok(requests.every(({ op }) => op === 1));
+  assert.equal(app.element('usbDiagnosticStatus').dataset.level, 'pass');
+  assert.match(app.element('usbDiagnosticStatus').textContent, /100 kHz/);
+  assert.match(app.element('usbDiagnosticStatus').textContent, /not measured|未测量/i);
+});
+
+test('USB clock diagnostics stop at an unstable read and show a failed result', async () => {
+  const app = loadApp();
+  const requests = [];
+  app.context.registerStub = async (request) => {
+    requests.push({ ...request });
+    return { ...request, status: 0, value: request.addr === 6 && requests.length < 5 ? 1 : 0 };
+  };
+  app.evaluate("state.transport = 'usb'; state.usb = { connected: true, speedKhz: 100, register: registerStub };");
+  await assert.rejects(app.evaluate('checkUsbCommunicationClock()'), /changed between reads|变化|不稳定/i);
+  assert.equal(requests.length, 8);
+  assert.ok(requests.every(({ op }) => op === 1));
+  assert.equal(app.element('usbDiagnosticStatus').dataset.level, 'fail');
+});
+
 test('shared register controls route to USB without touching GATT', async () => {
   const app = loadApp();
   const calls = [];
@@ -111,6 +163,118 @@ test('Bluetooth register requests retain their existing binary protocol', async 
   const result = await app.evaluate('sendRegReq({op: 1, target: 1, width: 2, addr: 0x0e, value: 0, mask: 0xffff})');
   assert.equal(result.value, 0x020d);
   assert.deepEqual(packets, [[0, 1, 1, 2, 14, 0, 0, 0, 255, 255]]);
+  assert.equal(app.evaluate('state.pendingReg.size'), 0);
+});
+
+test('USB writes verify their readback before another queued register request can start', async () => {
+  const app = loadApp();
+  const calls = [];
+  app.context.registerStub = async (request) => {
+    calls.push({ ...request });
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    return { ...request, status: 0, value: request.addr === 0x0e ? 0x020d : 0x0001 };
+  };
+  app.evaluate("state.transport = 'usb'; state.usb = { connected: true, register: registerStub };");
+  await app.evaluate(`Promise.all([
+    sendRegReq({op: 3, target: 1, width: 2, addr: 0x0e, value: 0x0200, mask: 0xff00}),
+    sendRegReq({op: 2, target: 1, width: 2, addr: 0x10, value: 0x0001, mask: 0xffff})
+  ])`);
+  assert.deepEqual(calls.map(({ op, addr }) => [op, addr]), [[3, 0x0e], [1, 0x0e], [2, 0x10], [1, 0x10]]);
+});
+
+test('USB readback mismatch rejects the write without replaying it', async () => {
+  const app = loadApp();
+  const calls = [];
+  app.context.registerStub = async (request) => {
+    calls.push({ ...request });
+    return { ...request, status: 0, value: request.op === 1 ? 0x010d : 0x020d };
+  };
+  app.evaluate("state.transport = 'usb'; state.usb = { connected: true, register: registerStub };");
+  await assert.rejects(app.evaluate('sendRegReq({op: 2, target: 1, width: 2, addr: 0x0e, value: 0x020d, mask: 0xffff})'), /readback|回读/i);
+  assert.deepEqual(calls.map(({ op }) => op), [2, 1]);
+});
+
+test('USB explicit reset is sent once without attempting to read its write-only register', async () => {
+  const app = loadApp();
+  const calls = [];
+  app.context.registerStub = async (request) => {
+    calls.push({ ...request });
+    return { ...request, status: 0 };
+  };
+  app.evaluate("state.transport = 'usb'; state.usb = { connected: true, register: registerStub };");
+  await app.evaluate('sendRegReq({op: 2, target: 1, width: 2, addr: 0x08, value: 1, mask: 0xffff})');
+  assert.deepEqual(calls.map(({ op, addr }) => [op, addr]), [[2, 0x08]]);
+});
+
+test('a readback mismatch cancels writes already queued in the same batch', async () => {
+  const app = loadApp();
+  const calls = [];
+  app.context.registerStub = async (request) => {
+    calls.push({ ...request });
+    return { ...request, status: 0, value: 0x000d };
+  };
+  app.evaluate("state.transport = 'usb'; state.usb = { connected: true, register: registerStub };");
+  const results = await app.evaluate(`Promise.allSettled([
+    sendRegReq({op: 2, target: 1, width: 2, addr: 0x0e, value: 0x020d, mask: 0xffff}),
+    sendRegReq({op: 2, target: 1, width: 2, addr: 0x16, value: 0x020d, mask: 0xffff})
+  ])`);
+  assert.equal(results[0].status, 'rejected');
+  assert.equal(results[1].status, 'rejected');
+  assert.deepEqual(calls.map(({ op, addr }) => [op, addr]), [[2, 0x0e], [1, 0x0e]]);
+});
+
+test('Bluetooth register writes leave at least 100 ms after acknowledgement before the next request', async () => {
+  const app = loadApp();
+  const starts = [];
+  const acknowledgements = [];
+  app.context.gattWrite = async (buffer) => {
+    const view = new DataView(buffer);
+    starts.push(performance.now());
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    acknowledgements.push(performance.now());
+    app.context.response = {
+      seq: view.getUint8(0), op: view.getUint8(1), target: 1, status: 0,
+      addr: view.getUint16(4, true), value: view.getUint16(6, true), mask: view.getUint16(8, true),
+    };
+    app.evaluate('onRegRsp(response)');
+  };
+  app.evaluate("state.transport = 'bluetooth'; state.chars.regReq = { writeValueWithResponse: gattWrite };");
+  await app.evaluate(`Promise.all([
+    sendRegReq({op: 2, target: 1, width: 2, addr: 0x0e, value: 0x020d, mask: 0xffff}),
+    sendRegReq({op: 3, target: 1, width: 2, addr: 0x10, value: 1, mask: 1}),
+    sendRegReq({op: 1, target: 1, width: 2, addr: 0x12, value: 0, mask: 0xffff})
+  ])`);
+  assert.equal(starts.length, 3);
+  for (let index = 1; index < starts.length; index += 1) {
+    assert.ok(starts[index] - acknowledgements[index - 1] >= 99,
+      `request ${index} started ${starts[index] - acknowledgements[index - 1]} ms after the preceding write acknowledgement`);
+  }
+  assert.equal(app.evaluate('state.pendingReg.size'), 0);
+});
+
+test('a failed Bluetooth write releases its queue after the timing margin without replay', async () => {
+  const app = loadApp();
+  const starts = [];
+  let failedAt = 0;
+  app.context.gattWrite = async (buffer) => {
+    const view = new DataView(buffer);
+    starts.push(performance.now());
+    if (starts.length === 1) {
+      failedAt = performance.now();
+      throw new Error('GATT transport write failed');
+    }
+    app.context.responseSequence = view.getUint8(0);
+    app.evaluate('onRegRsp({seq: responseSequence, op: 1, target: 1, status: 0, addr: 0x0e, value: 0x020d, mask: 0xffff})');
+  };
+  app.evaluate("state.transport = 'bluetooth'; state.chars.regReq = { writeValueWithResponse: gattWrite };");
+  const results = await app.evaluate(`Promise.allSettled([
+    sendRegReq({op: 2, target: 1, width: 2, addr: 0x0e, value: 0x020d, mask: 0xffff}),
+    sendRegReq({op: 1, target: 1, width: 2, addr: 0x0e, value: 0, mask: 0xffff})
+  ])`);
+  assert.equal(results[0].status, 'rejected');
+  assert.equal(results[1].status, 'fulfilled');
+  assert.equal(starts.length, 2);
+  assert.ok(starts[1] - failedAt >= 99);
   assert.equal(app.evaluate('state.pendingReg.size'), 0);
 });
 
@@ -160,10 +324,11 @@ test('USB selected initialization writes only PW_CTRL and verifies its readback'
   app.context.eventSink = (event) => events.push(JSON.parse(JSON.stringify(event)));
   app.evaluate("state.transport = 'usb'; state.usb = { connected: true, register: registerStub }; onSivyTestResult = eventSink;");
   await app.evaluate('runUsbSivyTest(SIVY_TEST.SELECTED_INIT_WRITE, 8)');
-  assert.deepEqual(requests.map(({ op, addr, value }) => ({ op, addr, value })), [
+  assert.deepEqual(requests.filter(({ op }) => op !== 1).map(({ op, addr, value }) => ({ op, addr, value })), [
     { op: 2, addr: 0x38, value: 0x36db },
-    { op: 1, addr: 0x38, value: 0 },
   ]);
+  assert.ok(requests.filter(({ op }) => op === 1).length >= 1);
+  assert.ok(requests.every(({ addr }) => addr === 0x38));
   assert.equal(events.at(-1).matchCount, 1);
   assert.equal(events.at(-1).status, 0);
 });
@@ -187,6 +352,225 @@ test('failed test restoration remains visible and preserves the original readbac
   app.evaluate("state.transport = 'usb'; appendAscTestResult = rowSink; sendRegReq = registerStub;");
   await assert.rejects(app.evaluate('runAscRegisterWriteVerify()'), /readback failed/);
   assert.ok(rows.some((row) => row.step === '恢复' && row.pass === false));
+});
+
+test('channel batch stops after a thrown register error and records the failed register', async () => {
+  const app = loadApp();
+  const requests = [];
+  const summaries = [];
+  const rows = [];
+  app.element('ch0WriteConfirm').checked = true;
+  app.context.plan = [0x0e, 0x10, 0x12, 0x14].map((addr) => ({
+    name: `CH0-${addr.toString(16)}`, addr, value: 0x020d, mask: 0xffff, detail: 'test configuration',
+  }));
+  app.context.registerStub = async (request) => {
+    requests.push({ ...request });
+    if (request.addr === 0x10) throw new Error('write acknowledgement lost');
+    return { ...request, status: 0 };
+  };
+  app.context.summarySink = (channel, text, level) => summaries.push({ channel, text, level });
+  app.context.rowSink = (channel, row) => rows.push(row);
+  app.evaluate(`
+    state.transport = 'usb';
+    getChannelRegisterPlan = () => plan;
+    sendRegReq = registerStub;
+    setChannelSummary = summarySink;
+    appendChannelResult = rowSink;
+  `);
+  await assert.rejects(app.evaluate('writeChannelRegisters(0)'), /acknowledgement lost/);
+  assert.deepEqual(requests.map(({ addr }) => addr), [0x0e, 0x10]);
+  assert.equal(summaries.at(-1).level, 'fail');
+  assert.ok(rows.some((row) => row.pass === false && /0x10/i.test(row.addr)));
+});
+
+test('frequency batch stops after a thrown register error and records the failed register', async () => {
+  const app = loadApp();
+  const requests = [];
+  const summaries = [];
+  const rows = [];
+  const order = Array.from(app.evaluate('FREQUENCY_WRITE_ORDER'));
+  app.element('frequencyWriteConfirm').checked = true;
+  app.context.plan = order.map((addr) => ({
+    name: `CLOCK-${addr.toString(16)}`, addr, value: addr === 0x06 ? 1 : 0, mask: 0xffff, detail: 'test clock configuration',
+  }));
+  app.context.registerStub = async (request) => {
+    requests.push({ ...request });
+    if (request.op === 1) return { ...request, status: 0, value: request.addr === 0x06 ? 1 : 0 };
+    if (request.addr === order[1]) throw new Error('clock register transfer failed');
+    return { ...request, status: 0, verified: true };
+  };
+  app.context.summarySink = (text, level) => summaries.push({ text, level });
+  app.context.rowSink = (row) => rows.push(row);
+  app.evaluate(`
+    state.transport = 'usb';
+    getFrequencyRegisterPlan = () => plan;
+    sendRegReq = registerStub;
+    setFrequencySummary = summarySink;
+    appendFrequencyResult = rowSink;
+  `);
+  await assert.rejects(app.evaluate('writeFrequencyControl()'), /clock register transfer failed/);
+  assert.deepEqual(requests.filter(({ op }) => op !== 1).map(({ addr }) => addr), order.slice(0, 2));
+  assert.equal(summaries.at(-1).level, 'fail');
+  assert.ok(rows.some((row) => row.pass === false && Number(row.addr) === order[1]));
+});
+
+test('frequency batch refuses a clock plan with no enabled source before writing', async () => {
+  const app = loadApp();
+  const requests = [];
+  const order = Array.from(app.evaluate('FREQUENCY_WRITE_ORDER'));
+  app.element('frequencyWriteConfirm').checked = true;
+  app.context.plan = order.map((addr) => ({ name: `CLOCK-${addr}`, addr, value: 0, mask: 0xffff, detail: '' }));
+  app.context.registerStub = async (request) => {
+    requests.push({ ...request });
+    return { ...request, status: 0 };
+  };
+  app.evaluate("state.transport = 'usb'; getFrequencyRegisterPlan = () => plan; sendRegReq = registerStub;");
+  await assert.rejects(app.evaluate('writeFrequencyControl()'), /HSI|clock|时钟/i);
+  assert.equal(requests.length, 0);
+});
+
+function frequencyHandoverFixture(initialClock, targetClock) {
+  const app = loadApp();
+  const requests = [];
+  const transitions = [];
+  const registers = new Map([[0, 0x000c], [2, 0], [4, 0], [6, 1], [0x0a, 0], [0x3a, 0], ...initialClock]);
+  app.element('frequencyWriteConfirm').checked = true;
+  app.context.plan = JSON.parse(app.evaluate('JSON.stringify(FREQUENCY_REGISTERS)')).map((entry) => ({
+    ...entry, value: targetClock.get(entry.addr) ?? registers.get(entry.addr), detail: 'clock handover test',
+  }));
+  app.context.registerStub = async (request) => {
+    requests.push({ ...request });
+    if (request.op !== 1) {
+      registers.set(request.addr, (registers.get(request.addr) & ~request.mask) | (request.value & request.mask));
+      transitions.push(new Map(registers));
+    }
+    return { ...request, status: 0, value: registers.get(request.addr), verified: request.op !== 1 };
+  };
+  app.evaluate(`
+    state.transport = 'usb';
+    getFrequencyRegisterPlan = () => plan;
+    sendRegReq = registerStub;
+    readFrequencyControl = async () => {};
+  `);
+  return { app, requests, transitions, registers };
+}
+
+test('frequency handover enables HSI and switches to it before disabling the active PLL', async () => {
+  const { app, requests, transitions, registers } = frequencyHandoverFixture(
+    new Map([[2, 0x4001], [4, 1], [6, 0x1000]]),
+    new Map([[2, 0], [4, 0], [6, 0x1001]]));
+  await app.evaluate('writeFrequencyControl()');
+  const writes = requests.filter(({ op }) => op !== 1);
+  assert.deepEqual(writes.slice(0, 2).map(({ addr, value, mask }) => [addr, value, mask]), [[6, 1, 1], [2, 0, 1]]);
+  assert.equal(registers.get(2) & 1, 0);
+  assert.equal(registers.get(4) & 1, 0);
+  assert.equal(registers.get(6) & 1, 1);
+  for (const snapshot of transitions) {
+    app.context.clockSnapshot = snapshot;
+    assert.equal(app.evaluate('inspectAscClockRegisters(clockSnapshot).warnings.length'), 0);
+  }
+});
+
+test('frequency handover disables HSI only after the external PLL becomes the selected source', async () => {
+  const { app, requests, transitions, registers } = frequencyHandoverFixture(
+    new Map([[2, 0], [4, 0], [6, 0x1001]]),
+    new Map([[2, 0x4001], [4, 1], [6, 0x1000]]));
+  await app.evaluate('writeFrequencyControl()');
+  const writes = requests.filter(({ op }) => op !== 1);
+  const hsiProgramming = writes.find(({ addr }) => addr === 6);
+  assert.equal(hsiProgramming.value & 1, 1);
+  const inputSelection = writes.findIndex(({ addr, mask }) => addr === 2 && mask === 0x4000);
+  const pllProgramming = writes.findIndex(({ addr }) => addr === 4);
+  const mainHandover = writes.findIndex(({ addr, mask }) => addr === 2 && mask !== 0x4000);
+  assert.ok(inputSelection >= 0 && inputSelection < pllProgramming && pllProgramming < mainHandover);
+  assert.deepEqual(writes.at(-1), { target: 1, op: 3, width: 2, addr: 6, value: 0, mask: 1 });
+  assert.equal(writes.at(-2).addr, 2);
+  assert.equal(registers.get(2), 0x4001);
+  assert.equal(registers.get(6) & 1, 0);
+  for (const snapshot of transitions) {
+    app.context.clockSnapshot = snapshot;
+    assert.equal(app.evaluate('inspectAscClockRegisters(clockSnapshot).warnings.length'), 0);
+  }
+});
+
+test('frequency handover performs no write when its preflight register read fails', async () => {
+  const { app, requests } = frequencyHandoverFixture(new Map(), new Map());
+  app.context.registerStub = async (request) => {
+    requests.push({ ...request });
+    throw new Error('preflight connection lost');
+  };
+  app.evaluate('sendRegReq = registerStub;');
+  await assert.rejects(app.evaluate('writeFrequencyControl()'), /preflight connection lost/);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].op, 1);
+  assert.match(app.element('frequencySummary').textContent, /before writing/);
+});
+
+function registerWriteVerificationFixture({ disconnectAfterWrite = false } = {}) {
+  const app = loadApp();
+  const rows = [];
+  const requests = [];
+  let registerValue = 0x000d;
+  let readbackFailurePending = false;
+  app.element('ascTestWriteEnable').checked = true;
+  app.element('ascTestWriteAddr').value = '0x0e';
+  app.element('ascTestWriteMask').value = '0xff00';
+  app.element('ascTestWriteValue').value = '0x0200';
+  app.context.rowSink = (row) => rows.push(row);
+  app.context.registerStub = async (request) => {
+    requests.push({ ...request });
+    if (request.op !== 1) {
+      registerValue = (registerValue & ~request.mask) | (request.value & request.mask);
+      if ((registerValue & 0xff00) === 0x0200) readbackFailurePending = true;
+      return { ...request, status: 0, value: registerValue };
+    }
+    if (readbackFailurePending) {
+      readbackFailurePending = false;
+      if (disconnectAfterWrite) app.evaluate('state.usb.connected = false; setConnected = () => {}; setUsbStatus = () => {};');
+      throw new Error('acknowledged write readback failed');
+    }
+    return { ...request, status: 0, value: registerValue };
+  };
+  app.evaluate("state.transport = 'usb'; state.usb = { connected: true, register: registerStub }; appendAscTestResult = rowSink;");
+  return { app, rows, requests, value: () => registerValue };
+}
+
+test('register write test restores the original value after an acknowledged write readback fails', async () => {
+  const { app, rows, requests, value } = registerWriteVerificationFixture();
+  await assert.rejects(app.evaluate('runAscRegisterWriteVerify()'), /acknowledged write readback failed/);
+  assert.deepEqual(requests.filter(({ op }) => op !== 1).map(({ value }) => value), [0x0200, 0x000d]);
+  assert.equal(value(), 0x000d);
+  assert.ok(rows.some((row) => row.step === '恢复' && row.pass));
+});
+
+test('register write test records unconfirmed restoration without another write after USB is lost', async () => {
+  const { app, rows, requests } = registerWriteVerificationFixture({ disconnectAfterWrite: true });
+  await assert.rejects(app.evaluate('runAscRegisterWriteVerify()'), /acknowledged write readback failed/);
+  assert.equal(requests.filter(({ op }) => op !== 1).length, 1);
+  assert.ok(rows.some((row) => row.step === '恢复' && row.pass === false && /恢复|restore/i.test(`${row.status} ${row.note}`)));
+});
+
+test('register test reports an uncertain write and unconfirmed restoration after a data NACK', async () => {
+  const app = loadApp();
+  const rows = [];
+  let writes = 0;
+  app.element('ascTestWriteEnable').checked = true;
+  app.element('ascTestWriteAddr').value = '0x0e';
+  app.element('ascTestWriteMask').value = '0xff00';
+  app.element('ascTestWriteValue').value = '0x0200';
+  app.context.rowSink = row => rows.push(row);
+  app.context.registerStub = async request => {
+    if (request.op === 1) return { ...request, value: 0x000d, status: 0 };
+    writes += 1;
+    app.evaluate('state.usb.connected = false;');
+    const error = new Error('data-low NACK after an uncertain register write');
+    error.details = { operation: 'write', register: 0x0e, phase: 'data-low' };
+    throw error;
+  };
+  app.evaluate("state.transport = 'usb'; state.usb = { connected: true, register: registerStub }; sendRegReq = registerStub; appendAscTestResult = rowSink;");
+  await assert.rejects(app.evaluate('runAscRegisterWriteVerify()'), /data-low NACK/);
+  assert.equal(writes, 1);
+  assert.ok(rows.some(row => row.step === '恢复' && !row.pass && /恢复未确认/.test(row.status)));
 });
 
 function bluetoothFixture({ failCharacteristic = null } = {}) {

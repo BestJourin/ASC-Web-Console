@@ -9,6 +9,10 @@ const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '..', 'usb_transport.js'), 'utf8');
 const READ_0 = [0xaa, 0x74, 0x82, 0xf0, 0, 0x74, 0x81, 0xf1, 0xc1, 0xc0, 0x75, 0];
 const STOP = [0xaa, 0x75, 0];
+const writeHeader = (register = 0x0e) => [0xaa, 0x74, 0x82, 0xf0, register, 0];
+const writeData = (value = 0x020d) => [0xaa, 0x82, value >> 8, value & 0xff, 0x75, 0];
+const isWriteHeader = frame => frame[1] === 0x74 && frame.length === 6;
+const isWriteData = frame => frame[1] === 0x82 && frame.length === 6;
 
 class FakeDevice {
   constructor() {
@@ -17,6 +21,7 @@ class FakeDevice {
     this.productName = 'CH347F test';
     this.opened = false;
     this.frames = [];
+    this.events = [];
     this.replies = [];
     this.claims = [];
     this.releases = [];
@@ -49,22 +54,31 @@ class FakeDevice {
     assert.equal(endpoint, 6);
     const frame = Array.from(data);
     this.frames.push(frame);
+    this.events.push({ kind: 'out', at: performance.now(), frame });
     if (frame[0] === 0xe2) this.replies.push([0xe2, 1, 0, 0]);
-    if (frame[0] === 0xaa && frame[1] === 0x74) {
+    if (frame[0] === 0xaa && (frame[1] === 0x74 || isWriteData(frame))) {
+      if (isWriteHeader(frame)) this.pendingRegister = frame[4];
       if (this.nextReplyParts) {
         this.replies.push(...this.nextReplyParts);
         this.nextReplyParts = null;
       } else if (this.nextReply) {
         this.replies.push(this.nextReply);
         this.nextReply = null;
+      } else if (isWriteData(frame)) {
+        assert.notEqual(this.pendingRegister, undefined, 'data must continue an open write transaction');
+        const reply = this.nextDataReply || [1, 1];
+        this.nextDataReply = null;
+        if (reply.length === 2 && reply.every(ack => ack === 1)) this.values.set(this.pendingRegister, (frame[2] << 8) | frame[3]);
+        this.pendingRegister = undefined;
+        this.replies.push(reply);
+      } else if (isWriteHeader(frame)) {
+        this.replies.push([1, 1]);
       } else if (frame[2] === 0x82) {
         const value = this.values.get(frame[4]) || 0;
         this.replies.push([1, 1, 1, value >> 8, value & 0xff]);
-      } else if (frame[2] === 0x84) {
-        this.values.set(frame[4], (frame[5] << 8) | frame[6]);
-        this.replies.push([1, 1, 1, 1]);
       }
     }
+    if (frame.length === 3 && frame[1] === 0x75) this.pendingRegister = undefined;
     return { status: 'ok', bytesWritten: data.length };
   }
 
@@ -75,6 +89,7 @@ class FakeDevice {
     if (this.blockRead) return new Promise(() => {});
     const bytes = this.replies.shift();
     if (!bytes) throw new Error('No fake response');
+    this.events.push({ kind: 'in', at: performance.now(), bytes });
     // Exercise the DataView offset rather than assuming its buffer starts at 0.
     const buffer = Uint8Array.from([0xee, ...bytes, 0xee]).buffer;
     return { status: 'ok', data: new DataView(buffer, 1, bytes.length) };
@@ -90,7 +105,7 @@ function fixture(options = {}) {
     addEventListener(name, callback) { listeners.set(name, callback); },
     removeEventListener(name) { listeners.delete(name); },
   };
-  const context = vm.createContext({ navigator: { usb }, isSecureContext: true, setTimeout, clearTimeout, Uint8Array, DataView, ...options });
+  const context = vm.createContext({ navigator: { usb }, isSecureContext: true, setTimeout, clearTimeout, Uint8Array, DataView, performance, ...options });
   vm.runInContext(source, context);
   const Transport = vm.runInContext('UsbI2cTransport', context);
   const notifications = [];
@@ -107,6 +122,8 @@ test('picker runs synchronously and CH347F initializes and probes the defined re
   assert.deepEqual(JSON.parse(JSON.stringify(selected[0])), { filters: [{ vendorId: 0x1a86, productId: 0x55de }] });
   const result = await connecting;
   assert.equal(result.probeValue, 0x000c);
+  assert.equal(result.writeDelayMs, 100);
+  assert.equal(result.sclStretch, false);
   assert.equal(transport.connected, true);
   assert.deepEqual(device.claims, [4]);
   assert.deepEqual(device.frames, [
@@ -114,6 +131,180 @@ test('picker runs synchronously and CH347F initializes and probes the defined re
     [0xaa, 0x61, 0], [0xaa, 0x16, 0], STOP, READ_0,
   ]);
   await transport.disconnect();
+});
+
+test('initialization settles after pin mux, timing settings and STOP before probing', async () => {
+  const { transport, device } = fixture();
+  await transport.connect({ speedKhz: 20, sclStretch: true });
+  const outputs = device.events.filter(event => event.kind === 'out');
+  const muxAck = device.events.find(event => event.kind === 'in');
+  assert.deepEqual(outputs[1].frame, [0xaa, 0x60, 0]);
+  assert.deepEqual(outputs[2].frame, [0xaa, 0x15, 0]);
+  assert.ok(outputs[1].at - muxAck.at >= 20, 'pin mux acknowledgement must settle for at least 20 ms');
+  assert.ok(outputs[3].at - outputs[2].at >= 20, 'clock settings must settle for at least 20 ms');
+  assert.ok(outputs[4].at - outputs[3].at >= 100, 'initial STOP must settle for at least 100 ms');
+  await transport.disconnect();
+});
+
+test('invalid SCL stretch options do not open a device or display the picker', async () => {
+  const { transport, device, selected } = fixture();
+  await assert.rejects(transport.connect({ sclStretch: 'on' }), error => error.code === 'INVALID_ARGUMENT');
+  assert.equal(selected.length, 0);
+  assert.equal(device.opened, false);
+});
+
+test('staged writes wait after register ACK and keep START/STOP around both big-endian data bytes', async () => {
+  const { transport, device } = fixture();
+  await transport.connect();
+  const start = device.events.length;
+  await transport.register(request(2, 0xabcd));
+  const events = device.events.slice(start);
+  assert.deepEqual(events.filter(event => event.kind === 'out').map(event => event.frame), [writeHeader(), writeData(0xabcd)]);
+  assert.deepEqual(events[1].bytes, [1, 1]);
+  assert.ok(events[2].at - events[1].at >= 2, 'data phase must wait at least 2 ms after register ACK');
+  assert.equal(events[0].frame.includes(0x75), false, 'register phase must not release the I2C transaction');
+  assert.equal(events[2].frame.includes(0x74), false, 'data phase must continue without a repeated START');
+  assert.equal(device.values.get(0x0e), 0xabcd);
+  await transport.disconnect();
+});
+
+test('disconnect between register and data phases sends STOP without writing data or reaching a replacement connection', async () => {
+  const { transport, device } = fixture();
+  await transport.connect();
+  const start = device.frames.length;
+  const originalSettle = transport.settle.bind(transport);
+  let notifyStageStarted;
+  const stageStarted = new Promise(resolve => { notifyStageStarted = resolve; });
+  transport.settle = (milliseconds, revision) => {
+    if (milliseconds !== 2) return originalSettle(milliseconds, revision);
+    const waiting = originalSettle(1000, revision);
+    notifyStageStarted();
+    return waiting;
+  };
+  const pending = transport.register(request(2, 0x020d));
+  const rejected = assert.rejects(pending, error => error.code === 'USB_DISCONNECTED');
+  await stageStarted;
+  await transport.disconnect();
+  await rejected;
+  assert.deepEqual(device.frames.slice(start), [writeHeader(), STOP]);
+  assert.equal(device.values.get(0x0e), 0x000d);
+  const replacement = new FakeDevice();
+  await transport.connect({ device: replacement });
+  assert.equal(replacement.frames.some(isWriteData), false);
+  assert.equal(transport.connected, true);
+  await transport.disconnect();
+});
+
+test('every write ACK settles for 100 ms before readback or the next masked write', async () => {
+  const { transport, device } = fixture();
+  await transport.connect();
+  device.events.length = 0;
+  await Promise.all([
+    transport.register(request(2, 0x020d)),
+    transport.register(request()),
+    transport.register(request(3, 0x0400, 0xff00)),
+    transport.register(request(2, 0x060d)),
+  ]);
+  const writes = device.events.filter(event => event.kind === 'out' && isWriteData(event.frame));
+  assert.equal(writes.length, 3);
+  for (const write of writes) {
+    const index = device.events.indexOf(write);
+    const ack = device.events[index + 1];
+    assert.equal(ack.kind, 'in');
+    const nextBusAccess = device.events.slice(index + 2).find(event => event.kind === 'out' && event.frame[1] === 0x74);
+    const end = nextBusAccess?.at ?? performance.now();
+    assert.ok(end - ack.at >= 100, 'each data ACK needs at least 100 ms before another register access');
+  }
+  await transport.disconnect();
+});
+
+test('a failed write stops immediately but preserves its 100 ms cooldown', async () => {
+  const { transport, device } = fixture();
+  await transport.connect();
+  device.events.length = 0;
+  device.nextDataReply = [1, 0];
+  await assert.rejects(transport.register(request(2, 0x020d)), error => error.code === 'I2C_NACK');
+  const ack = device.events.filter(event => event.kind === 'in').at(-1);
+  const stop = device.events.find(event => event.kind === 'out' && event.frame.length === STOP.length);
+  // STOP must run while the write cooldown remains pending, never wait for it.
+  assert.ok(transport.writeReadyAt > stop.at);
+  assert.ok(stop.at >= ack.at);
+  assert.equal(transport.connected, false);
+  const failureDeadline = transport.writeReadyAt;
+  await transport.connect({ device });
+  const probe = device.events.filter(event => event.kind === 'out' && event.frame[2] === 0x82).at(-1);
+  assert.ok(probe.at >= failureDeadline);
+  assert.equal(device.frames.filter(isWriteHeader).length, 1);
+  await transport.disconnect();
+});
+
+test('all write and read NACK phases identify the exact register and transmitted byte', async () => {
+  const cases = [
+    { op: 2, phases: ['address-write', 'register', 'data-high', 'data-low'] },
+    { op: 1, phases: ['address-write', 'register', 'address-read'] },
+  ];
+  for (const { op, phases } of cases) {
+    for (let index = 0; index < phases.length; index += 1) {
+      const { transport, device } = fixture();
+      await transport.connect();
+      if (op === 2 && index >= 2) device.nextDataReply = [...Array(index - 2).fill(1), 0];
+      else device.nextReply = [...Array(index).fill(1), 0];
+      await assert.rejects(transport.register(request(op, 0x020d)), error => {
+        assert.equal(error.code, 'I2C_NACK');
+        assert.equal(error.details.register, 0x0e);
+        assert.equal(error.details.address, 0x78);
+        assert.equal(error.details.operation, op === 2 ? 'write' : 'read');
+        assert.equal(error.details.phase, phases[index]);
+        assert.equal(error.details.transmittedByte, index + 1);
+        assert.match(error.message, /register 0x0E/);
+        assert.ok(error.message.includes(phases[index]));
+        return true;
+      });
+      assert.equal(device.opened, false);
+      if (op === 2 && index < 2) assert.equal(device.frames.filter(isWriteData).length, 0, 'a refused register phase must never send data');
+    }
+  }
+});
+
+test('USB write errors retain register context and cooldown without retrying', async () => {
+  const { transport, device } = fixture();
+  await transport.connect();
+  const originalOutput = device.transferOut.bind(device);
+  let attempts = 0;
+  device.transferOut = (endpoint, data) => {
+    if (isWriteData(Array.from(data))) {
+      attempts += 1;
+      throw new DOMException('The USB write pipe closed.', 'NetworkError');
+    }
+    return originalOutput(endpoint, data);
+  };
+  await assert.rejects(transport.register(request(2, 0x020d)), error => {
+    assert.equal(error.code, 'USB_TRANSFER');
+    assert.equal(error.details.operation, 'write');
+    assert.equal(error.details.register, 0x0e);
+    assert.equal(error.details.address, 0x78);
+    assert.match(error.message, /register 0x0E/);
+    return true;
+  });
+  assert.equal(attempts, 1);
+  assert.ok(transport.writeReadyAt > performance.now());
+  assert.deepEqual(device.frames.at(-1), STOP);
+});
+
+test('disconnect after the data ACK cancels the 100 ms delay and queued readback', async () => {
+  const { transport, device } = fixture();
+  await transport.connect();
+  const start = device.frames.length;
+  const pendingWrite = transport.register(request(2, 0x020d));
+  const pendingRead = transport.register(request());
+  const rejectedWrite = assert.rejects(pendingWrite, error => error.code === 'USB_DISCONNECTED');
+  const rejectedRead = assert.rejects(pendingRead, error => error.code === 'USB_DISCONNECTED');
+  while (!device.frames.some(isWriteData) || !transport.pendingDelays.size) await new Promise(resolve => setTimeout(resolve, 0));
+  await transport.disconnect();
+  await Promise.all([rejectedWrite, rejectedRead]);
+  assert.equal(transport.pendingDelays.size, 0);
+  assert.equal(transport.connected, false);
+  assert.deepEqual(device.frames.slice(start), [writeHeader(), writeData(), STOP]);
 });
 
 test('register reads use repeated start, final NACK and STOP with big-endian data', async () => {
@@ -136,11 +327,11 @@ test('a register reply split across USB transfers is collected without losing AC
   await transport.disconnect();
 });
 
-test('16 mV control word is one complete two-byte register write', async () => {
+test('16 mV control word keeps two big-endian data bytes in one staged register transaction', async () => {
   const { transport, device } = fixture();
   await transport.connect();
   await transport.register(request(2, 0x020d));
-  assert.deepEqual(device.frames.at(-1), [0xaa, 0x74, 0x84, 0xf0, 0x0e, 2, 0x0d, 0x75, 0]);
+  assert.deepEqual(device.frames.slice(-2), [writeHeader(), writeData()]);
   assert.equal(device.values.get(0x0e), 0x020d);
   await transport.disconnect();
 });
@@ -152,7 +343,10 @@ test('concurrent masked updates remain atomic and preserve other bits', async ()
   const start = device.frames.length;
   await Promise.all([transport.register(request(3, 0x0200, 0xff00)), transport.register(request(3, 0x0010, 0x003c))]);
   assert.equal(device.values.get(0x0e), 0x0211);
-  assert.deepEqual(device.frames.slice(start).map(frame => frame[2]), [0x82, 0x84, 0x82, 0x84]);
+  assert.deepEqual(device.frames.slice(start), [
+    [0xaa, 0x74, 0x82, 0xf0, 0x0e, 0x74, 0x81, 0xf1, 0xc1, 0xc0, 0x75, 0], writeHeader(), writeData(0x020d),
+    [0xaa, 0x74, 0x82, 0xf0, 0x0e, 0x74, 0x81, 0xf1, 0xc1, 0xc0, 0x75, 0], writeHeader(), writeData(0x0211),
+  ]);
   await transport.disconnect();
 });
 
@@ -164,7 +358,8 @@ test('a truncated NACK reply is recognized immediately and releases the bus', as
   await assert.rejects(transport.register(request(2, 0x020d)), error => error.code === 'I2C_NACK');
   assert.equal(device.readCalls - previousReads, 1);
   assert.deepEqual(device.frames.at(-1), STOP);
-  assert.equal(device.frames.filter(frame => frame[2] === 0x84).length, 1);
+  assert.equal(device.frames.filter(isWriteHeader).length, 1);
+  assert.equal(device.frames.filter(isWriteData).length, 0);
   assert.equal(transport.connected, false);
   assert.equal(device.opened, false);
   assert.deepEqual(device.releases, [4]);
@@ -185,7 +380,8 @@ test('USB timeout closes the device and never repeats a write', async () => {
   await transport.connect();
   device.blockRead = true;
   await assert.rejects(transport.register(request(2, 0x020d)), error => error.code === 'USB_TIMEOUT');
-  assert.equal(device.frames.filter(frame => frame[2] === 0x84).length, 1);
+  assert.equal(device.frames.filter(isWriteHeader).length, 1);
+  assert.equal(device.frames.filter(isWriteData).length, 0);
   assert.equal(device.opened, false);
   assert.equal(transport.connected, false);
 });
@@ -267,7 +463,7 @@ test('queued operations cannot continue after the preceding I2C failure', async 
   device.nextReply = [0];
   const results = await Promise.allSettled([transport.register(request()), transport.register(request(2, 0x020d))]);
   assert.deepEqual(results.map(result => result.status), ['rejected', 'rejected']);
-  assert.equal(device.frames.filter(frame => frame[2] === 0x84).length, 0);
+  assert.equal(device.frames.filter(isWriteHeader).length, 0);
 });
 
 test('page disconnect sends STOP and closes only the claimed interface', async () => {
@@ -307,7 +503,7 @@ test('a queued request retains the validated address and value', async () => {
   write.addr = 0x08;
   write.value = 1;
   await pending;
-  assert.deepEqual(device.frames.at(-1), [0xaa, 0x74, 0x84, 0xf0, 0x0e, 2, 0x0d, 0x75, 0]);
+  assert.deepEqual(device.frames.slice(-2), [writeHeader(), writeData()]);
   await transport.disconnect();
 });
 
@@ -330,9 +526,11 @@ test('an old successful write completion cannot read a new connection reply', as
   const replacement = new FakeDevice();
   await transport.connect({ device: replacement });
   const reads = replacement.readCalls;
+  const readyAt = transport.writeReadyAt;
   completeOldOutput();
   await rejected;
   assert.equal(replacement.readCalls, reads);
+  assert.equal(transport.writeReadyAt, readyAt);
   assert.equal(transport.connected, true);
   await transport.disconnect();
 });
@@ -370,7 +568,8 @@ test('a stalled USB input is cleared and the failed write is not repeated', asyn
   device.transferIn = async () => ({ status: 'stall', data: null });
   await assert.rejects(transport.register(request(2, 0x020d)), error => error.code === 'USB_TRANSFER');
   assert.deepEqual(device.haltsCleared, [{ direction: 'in', endpoint: 6 }]);
-  assert.equal(device.frames.filter(frame => frame[2] === 0x84).length, 1);
+  assert.equal(device.frames.filter(isWriteHeader).length, 1);
+  assert.equal(device.frames.filter(isWriteData).length, 0);
   assert.deepEqual(device.frames.at(-1), STOP);
   assert.equal(device.opened, false);
 });

@@ -312,7 +312,7 @@ h2 {
 
 .usb-connection-fields {
   display: grid;
-  grid-template-columns: 150px 140px minmax(0, 1fr);
+  grid-template-columns: 150px 140px 150px minmax(0, 1fr);
   gap: 12px;
   align-items: end;
 }
@@ -323,6 +323,30 @@ h2 {
   color: var(--muted);
   font-size: 12px;
   line-height: 1.6;
+}
+
+.usb-diagnostics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  align-items: center;
+  padding-top: 12px;
+}
+
+.usb-diagnostics p {
+  flex-basis: 100%;
+  margin: 0;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.usb-diagnostics .hint {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.usb-diagnostics [data-level="fail"] {
+  color: var(--danger, #c32d36);
 }
 
 .usb-setup {

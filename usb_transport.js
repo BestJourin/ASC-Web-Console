@@ -14,6 +14,11 @@ const CH347_USB = Object.freeze({
   input: 0xc0,
   end: 0x00,
   speeds: Object.freeze({ 20: 0, 100: 1, 400: 2, 750: 3 }),
+  writeDelayMs: 100,
+  writeStageDelayMs: 2,
+  muxSettleMs: 20,
+  settingsSettleMs: 20,
+  busSettleMs: 100,
 });
 
 class UsbI2cTransport {
@@ -29,6 +34,8 @@ class UsbI2cTransport {
     this.connecting = false;
     this.claimed = false;
     this.queue = Promise.resolve();
+    this.writeReadyAt = 0;
+    this.pendingDelays = new Set();
     this.revision = 0;
     this.deviceDisconnected = (event) => {
       if (event.device !== this.device) return;
@@ -37,9 +44,10 @@ class UsbI2cTransport {
     };
   }
 
-  error(message, code) {
+  error(message, code, details) {
     const error = new Error(message);
     error.code = code;
+    if (details) error.details = details;
     return error;
   }
 
@@ -47,13 +55,16 @@ class UsbI2cTransport {
     return globalThis.isSecureContext !== false && !!globalThis.navigator?.usb;
   }
 
-  async connect({ address = 0x78, speedKhz = 100, device } = {}) {
+  async connect({ address = 0x78, speedKhz = 100, sclStretch = false, device } = {}) {
     if (this.device || this.connected || this.connecting) throw this.error('Disconnect the current USB device first.', 'USB_BUSY');
     if (!Number.isInteger(address) || address < 0x78 || address > 0x7f) {
       throw this.error('ASC I2C address must be between 0x78 and 0x7F.', 'INVALID_ARGUMENT');
     }
     if (!Object.hasOwn(CH347_USB.speeds, speedKhz)) {
       throw this.error('I2C speed must be 20, 100, 400 or 750 kHz.', 'INVALID_ARGUMENT');
+    }
+    if (typeof sclStretch !== 'boolean') {
+      throw this.error('SCL clock stretching must be enabled or disabled with a boolean value.', 'INVALID_ARGUMENT');
     }
     if (!this.usb?.requestDevice || globalThis.isSecureContext === false) {
       throw this.error('WebUSB requires desktop Chrome or Edge and an HTTPS or localhost page.', 'USB_UNSUPPORTED');
@@ -79,6 +90,7 @@ class UsbI2cTransport {
     this.device = selected;
     this.address = address;
     this.speedKhz = speedKhz;
+    this.sclStretch = sclStretch;
     this.usb.addEventListener?.('disconnect', this.deviceDisconnected);
     try {
       const opening = selected.open();
@@ -119,13 +131,17 @@ class UsbI2cTransport {
       if (switched[0] !== 0xe2 || switched[1] !== 1 || switched[2] !== 0 || switched[3] !== 0) {
         throw this.error('CH347F refused the I2C pin configuration.', 'USB_PROTOCOL');
       }
+      await this.settle(CH347_USB.muxSettleMs, revision);
       await this.output(Uint8Array.of(CH347_USB.stream, 0x60 | CH347_USB.speeds[speedKhz], CH347_USB.end), revision);
-      await this.output(Uint8Array.of(CH347_USB.stream, 0x16, CH347_USB.end), revision);
+      // WCH CH347_CMD_I2C_STRETCH/UNSTRETCH are 0x15/0x16 respectively.
+      await this.output(Uint8Array.of(CH347_USB.stream, sclStretch ? 0x15 : 0x16, CH347_USB.end), revision);
+      await this.settle(CH347_USB.settingsSettleMs, revision);
       await this.output(this.stopPacket(), revision);
+      await this.settle(CH347_USB.busSettleMs, revision);
       const probeValue = await this.readRegister(0x00, revision);
       this.checkRevision(revision);
       this.connected = true;
-      return { connected: true, address, speedKhz, deviceName: selected.productName || 'CH347F', probeValue };
+      return { connected: true, address, speedKhz, sclStretch, writeDelayMs: CH347_USB.writeDelayMs, writeStageDelayMs: CH347_USB.writeStageDelayMs, deviceName: selected.productName || 'CH347F', probeValue };
     } catch (error) {
       const failure = typeof error.code === 'string' ? error : this.error(`Install the ASC WebUSB driver using the driver download button, close other USB tools, then reconnect. Target interface: 1A86:55DE / MI_04. ${error.message}`, 'USB_DRIVER_REQUIRED');
       if (revision === this.revision) await this.fail(failure, false);
@@ -147,6 +163,46 @@ class UsbI2cTransport {
 
   checkRevision(revision) {
     if (revision !== this.revision || !this.device) throw this.error('The USB connection changed during the operation.', 'USB_DISCONNECTED');
+  }
+
+  now() {
+    return globalThis.performance?.now() ?? Date.now();
+  }
+
+  async settle(milliseconds, revision) {
+    this.checkRevision(revision);
+    const deadline = this.now() + milliseconds;
+    let timer;
+    let cancel;
+    try {
+      await new Promise((resolve, reject) => {
+        cancel = () => reject(this.error('The USB connection changed during the operation.', 'USB_DISCONNECTED'));
+        this.pendingDelays.add(cancel);
+        const finish = () => {
+          const remaining = deadline - this.now();
+          if (remaining > 0) timer = setTimeout(finish, Math.ceil(remaining));
+          else resolve();
+        };
+        timer = setTimeout(finish, milliseconds);
+      });
+      this.checkRevision(revision);
+    } finally {
+      clearTimeout(timer);
+      this.pendingDelays.delete(cancel);
+    }
+  }
+
+  async waitForWriteSettle(revision) {
+    this.checkRevision(revision);
+    // Recheck the monotonic deadline because a browser timer may fire early.
+    while (this.writeReadyAt > this.now()) {
+      await this.settle(Math.ceil(this.writeReadyAt - this.now()), revision);
+    }
+  }
+
+  cancelDelays() {
+    for (const cancel of this.pendingDelays) cancel();
+    this.pendingDelays.clear();
   }
 
   async timed(operation, description) {
@@ -175,7 +231,7 @@ class UsbI2cTransport {
     }
   }
 
-  async reply(length, ackCount = 0, revision = this.revision) {
+  async reply(length, ackCount = 0, revision = this.revision, context = {}) {
     const bytes = [];
     while (bytes.length < length) {
       this.checkRevision(revision);
@@ -193,7 +249,17 @@ class UsbI2cTransport {
       // data bytes that the device will never send.
       const refused = bytes.slice(0, ackCount).findIndex((ack) => ack !== 1);
       if (refused !== -1) {
-        throw this.error(`I2C NACK from 0x${this.address.toString(16)} at transmitted byte ${refused + 1}. Check board power, BSL, address and signal levels; a stuck ASC may need a power cycle.`, 'I2C_NACK');
+        const phases = context.operation === 'write'
+          ? ['address-write', 'register', 'data-high', 'data-low']
+          : ['address-write', 'register', 'address-read'];
+        const transmittedByte = refused + (context.ackOffset || 0) + 1;
+        const phase = phases[transmittedByte - 1];
+        const action = context.operation === 'write' ? 'writing' : 'reading';
+        const register = context.register?.toString(16).padStart(2, '0').toUpperCase();
+        const location = register === undefined ? '' : ` while ${action} register 0x${register}`;
+        throw this.error(`I2C NACK from 0x${this.address.toString(16).toUpperCase()}${location} (${phase}, transmitted byte ${transmittedByte}). Check board power, BSL, address and signal levels; a stuck ASC may need a power cycle.`, 'I2C_NACK', {
+          ...context, address: this.address, phase, transmittedByte, ack: bytes[refused],
+        });
       }
     }
     return Uint8Array.from(bytes);
@@ -204,23 +270,61 @@ class UsbI2cTransport {
   }
 
   async readRegister(register, revision = this.revision) {
-    const address = this.address << 1;
-    await this.output(Uint8Array.of(
-      CH347_USB.stream, CH347_USB.start, CH347_USB.output | 2, address, register,
-      CH347_USB.start, CH347_USB.output | 1, address | 1,
-      CH347_USB.input | 1, CH347_USB.input, CH347_USB.stop, CH347_USB.end,
-    ), revision);
-    const response = await this.reply(5, 3, revision);
-    return (response[3] << 8) | response[4];
+    const context = { register, operation: 'read', address: this.address, speedKhz: this.speedKhz };
+    try {
+      await this.waitForWriteSettle(revision);
+      const address = this.address << 1;
+      await this.output(Uint8Array.of(
+        CH347_USB.stream, CH347_USB.start, CH347_USB.output | 2, address, register,
+        CH347_USB.start, CH347_USB.output | 1, address | 1,
+        CH347_USB.input | 1, CH347_USB.input, CH347_USB.stop, CH347_USB.end,
+      ), revision);
+      const response = await this.reply(5, 3, revision, context);
+      return (response[3] << 8) | response[4];
+    } catch (error) {
+      throw this.registerError(error, context);
+    }
   }
 
   async writeRegister(register, value, revision = this.revision) {
-    await this.output(Uint8Array.of(
-      CH347_USB.stream, CH347_USB.start, CH347_USB.output | 4,
-      this.address << 1, register, value >> 8, value & 0xff,
-      CH347_USB.stop, CH347_USB.end,
-    ), revision);
-    await this.reply(4, 4, revision);
+    const context = { register, operation: 'write', address: this.address, speedKhz: this.speedKhz };
+    try {
+      await this.waitForWriteSettle(revision);
+      try {
+        // Keep one I2C transaction open while the ASC decodes its register
+        // address. CH347F resumes the stream in the second USB packet: only
+        // that packet contains STOP, and neither data byte is a new address.
+        await this.output(Uint8Array.of(
+          CH347_USB.stream, CH347_USB.start, CH347_USB.output | 2,
+          this.address << 1, register, CH347_USB.end,
+        ), revision);
+        await this.reply(2, 2, revision, context);
+        await this.settle(CH347_USB.writeStageDelayMs, revision);
+        await this.output(Uint8Array.of(
+          CH347_USB.stream, CH347_USB.output | 2, value >> 8, value & 0xff,
+          CH347_USB.stop, CH347_USB.end,
+        ), revision);
+        await this.reply(2, 2, revision, { ...context, ackOffset: 2 });
+      } finally {
+        // A failed attempt may still have reached the ASC. Keep its cooldown
+        // without delaying the immediate STOP/close in the error handler.
+        if (revision === this.revision) {
+          this.writeReadyAt = Math.max(this.writeReadyAt, this.now() + CH347_USB.writeDelayMs);
+        }
+      }
+      await this.waitForWriteSettle(revision);
+    } catch (error) {
+      throw this.registerError(error, context);
+    }
+  }
+
+  registerError(error, context) {
+    const { register, operation } = context;
+    const failure = typeof error.code === 'string'
+      ? error
+      : this.error(`USB transfer failed while ${operation === 'write' ? 'writing' : 'reading'} register 0x${register.toString(16).padStart(2, '0').toUpperCase()}: ${error.message}`, 'USB_TRANSFER');
+    failure.details = { ...context, ...failure.details };
+    return failure;
   }
 
   validateRequest(request) {
@@ -304,6 +408,7 @@ class UsbI2cTransport {
     const hadDevice = this.device !== null;
     this.connected = false;
     this.revision += 1;
+    this.cancelDelays();
     await this.releaseDevice();
     if (hadDevice && notify) this.onDisconnect(error);
   }
@@ -311,6 +416,7 @@ class UsbI2cTransport {
   async disconnect() {
     this.connected = false;
     this.revision += 1;
+    this.cancelDelays();
     await this.releaseDevice();
   }
 }

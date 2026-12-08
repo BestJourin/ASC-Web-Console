@@ -1,6 +1,7 @@
 'use strict';
 
-const WEB_CONSOLE_BUILD = '20261207-webusb';
+const WEB_CONSOLE_BUILD = '20261208-i2c-staged-write';
+const ASC_WRITE_DELAY_MS = 100;
 
 const UUIDS = {
   ascService: '41534300-7a6d-4ef9-9c6b-5c5940000001',
@@ -182,6 +183,8 @@ const state = {
   sivyTestSeq: 0,
   sivyTestActiveSeq: null,
   pendingReg: new Map(),
+  regRequestQueue: Promise.resolve(),
+  regRequestRevision: 0,
   config: {
     version: 1,
     inputMode: 0,
@@ -251,6 +254,22 @@ const LANGUAGE_TEXT_EN = Object.freeze({
   'IIC 速率': 'I2C speed',
   '下载 Windows 驱动': 'Download Windows driver',
   'USB 适配器': 'USB adapter',
+  'SCL 时钟延展': 'SCL clock stretching',
+  '开启': 'Enabled',
+  '关闭（默认）': 'Disabled (default)',
+  '检查通信与时钟': 'Check communication and clocks',
+  '每次寄存器写入后等待至少 100 ms，再回读校验。': 'Wait at least 100 ms after each register write, then verify readback.',
+  '寄存器地址与数据之间等待至少 2 ms；写完等待至少 100 ms，再回读校验。': 'Wait at least 2 ms between the register address and data; wait at least 100 ms after writing, then verify readback.',
+  '连接后自动检查时钟配置；SCL 实际波形需用示波器测量。': 'Clock configuration is checked on connection; actual SCL waveforms require an oscilloscope.',
+  '正在检查 I2C 应答和时钟寄存器稳定性…': 'Checking I2C acknowledgements and clock register stability…',
+  'I2C 应答及读取稳定性 12/12 通过。': 'I2C ACK/read stability 12/12 passed.',
+  '时钟配置检查通过': 'Clock configuration checks passed',
+  '时钟警告：': 'Clock warning: ',
+  '主时钟=': 'main=', '标称 HSI=': 'HSI nominal=',
+  'PLL 输入=': 'PLL input=', 'SCL 配置=': 'SCL configured=',
+  '时钟延展=': 'stretch=', '写后等待=': 'write settle=',
+  '未测量实际 SCL 波形和 PLL 锁定状态。': 'Actual SCL waveform and PLL lock are not measured.',
+  '通信与时钟检查失败：': 'Communication/clock check failed: ',
   '尚未连接 USB 设备': 'USB device is disconnected',
   '正在连接 USB 设备…': 'Connecting to USB device…',
   'USB 设备已连接': 'USB device connected',
@@ -376,6 +395,18 @@ const LANGUAGE_TEXT_EN = Object.freeze({
 });
 
 const LANGUAGE_FRAGMENT_EN = Object.freeze([
+  ['I2C 应答及读取稳定性 12/12 通过。', 'I2C ACK/read stability 12/12 passed.'],
+  ['时钟配置检查通过', 'Clock configuration checks passed'],
+  ['时钟警告：', 'Clock warning: '], ['主时钟=', 'main='],
+  ['标称 HSI=', 'HSI nominal='], ['PLL 输入=', 'PLL input='],
+  ['SCL 配置=', 'SCL configured='], ['时钟延展=', 'stretch='], ['写后等待=', 'write settle='],
+  ['未测量实际 SCL 波形和 PLL 锁定状态。', 'Actual SCL waveform and PLL lock are not measured.'],
+  ['通信与时钟检查失败：', 'Communication/clock check failed: '],
+  ['时钟预备', 'Clock preparation'], ['时钟收尾', 'Clock handover'], ['已校验', 'Verified'],
+  ['先使能 HSI，保留当前调谐位。', 'Enable HSI first while preserving its tuning bits.'],
+  ['暂时切换主时钟到已使能的 HSI。', 'Temporarily select the enabled HSI as the main clock.'],
+  ['主时钟使用 HSI 时预先选择 PLL 输入，等待稳定后再配置 PLL。', 'Select the PLL input while using HSI, then wait before programming PLL.'],
+  ['目标主时钟已切换，最后关闭不再依赖的 HSI。', 'Disable unused HSI only after handing over the main clock.'],
   ['恢复未确认', 'Restore unconfirmed'],
   ['正在读取频率相关寄存器并反解位域', 'Reading frequency-related registers and decoding bitfields'],
   ['正在按安全顺序写入时钟与频率位域', 'Writing clock and frequency bitfields in source-safe order'],
@@ -687,6 +718,7 @@ async function connectUsb() {
   }
   const address = parseNumberStrict($('usbI2cAddress').value);
   const speedKhz = Number($('usbI2cSpeed').value);
+  const sclStretch = $('usbSclStretch').value === 'on';
   if (!Number.isInteger(address) || address < 0x78 || address > 0x7f) {
     throw new Error('ASC I2C address must be 0x78–0x7F');
   }
@@ -698,17 +730,69 @@ async function connectUsb() {
   } });
   setUsbStatus('请选择 USB 设备…', 'running');
   try {
-    const result = await client.connect({ address, speedKhz });
+    const result = await client.connect({ address, speedKhz, sclStretch });
     state.usb = client;
     state.usbAddress = address;
     setConnected(true);
     setUsbStatus(`USB-IIC connected · ${hex(address, 2)} · ${speedKhz} kHz`, 'pass');
     setRuntimeItem('runtimeBluetooth', '可用');
     setRuntimeItem('runtimeAdapter', result.deviceName || 'CH347F');
-    log(`WebUSB connected: ${hex(address, 2)}, ${speedKhz} kHz`);
+    log(`WebUSB connected: ${hex(address, 2)}, SCL configured ${speedKhz} kHz, stretch ${sclStretch ? 'on' : 'off'}, address/data gap ${result.writeStageDelayMs} ms, write settle ${ASC_WRITE_DELAY_MS} ms`);
+    await checkUsbCommunicationClock();
   } catch (error) {
+    await client.disconnect().catch(() => {});
     setConnected(false);
     setUsbStatus(error.message, 'fail');
+    throw error;
+  }
+}
+
+function inspectAscClockRegisters(values) {
+  const glb = values.get(0x02);
+  const pll = values.get(0x04);
+  const hsi = values.get(0x06);
+  const pllSelected = !!(glb & 1);
+  const externalPllInput = !!(glb & 0x4000);
+  const hsiEnabled = !!(hsi & 1);
+  const pllEnabled = !!(pll & 1);
+  const bypass = !!(pll & 0x2000);
+  const divider = (glb >> 1) & 0xff;
+  const warnings = [];
+  if (!hsiEnabled && (!pllSelected || !externalPllInput)) warnings.push('Clock path depends on HSI, but HSI_EN=0');
+  if (pllSelected && !pllEnabled && !bypass) warnings.push('Main clock selects PLL, but PLL_EN=0 and PLL_BYPASS=0');
+  if (divider !== 0 && (divider < 2 || divider % 2 !== 0)) warnings.push(`MC_SEL=${divider} is a reserved divider`);
+  return {
+    warnings,
+    description: `主时钟=${pllSelected ? 'PLL' : 'HSI'}, HSI_EN=${Number(hsiEnabled)}, 标称 HSI=${hsi & 2 ? 72 : 48} MHz, PLL_EN=${Number(pllEnabled)}, PLL_BYPASS=${Number(bypass)}, PLL 输入=${externalPllInput ? 'ECLK/HSE' : 'HSI'}, MC_SEL=${divider}`,
+  };
+}
+
+async function checkUsbCommunicationClock() {
+  if (state.transport !== 'usb' || !state.usb?.connected) throw new Error('Connect USB-IIC before checking the bus.');
+  const output = $('usbDiagnosticStatus');
+  output.textContent = '正在检查 I2C 应答和时钟寄存器稳定性…';
+  output.dataset.level = 'running';
+  try {
+    const values = new Map();
+    for (let round = 0; round < 3; round += 1) {
+      for (const addr of [0x00, 0x02, 0x04, 0x06]) {
+        const response = await sendRegReq({ target: 1, op: REG.READ, width: 2, addr, value: 0, mask: 0xffff });
+        if (response.status !== REG.OK) throw new Error(`Clock register ${hex(addr, 2)} read failed`);
+        if (round && values.get(addr) !== response.value) throw new Error(`Clock register ${hex(addr, 2)} changed between reads: ${hex(values.get(addr), 4)} / ${hex(response.value, 4)}`);
+        values.set(addr, response.value);
+      }
+      if (round < 2) await delay(20);
+    }
+    const result = inspectAscClockRegisters(values);
+    const status = result.warnings.length ? `时钟警告：${result.warnings.join('; ')}` : '时钟配置检查通过';
+    const details = `I2C 应答及读取稳定性 12/12 通过。 ${status}. ${result.description}. SCL 配置=${state.usb.speedKhz} kHz, 时钟延展=${state.usb.sclStretch ? 'on' : 'off'}, 写后等待=${ASC_WRITE_DELAY_MS} ms. 未测量实际 SCL 波形和 PLL 锁定状态。`;
+    output.textContent = details;
+    output.dataset.level = result.warnings.length ? 'warn' : 'pass';
+    log(details);
+    return { ...result, values, reads: 12 };
+  } catch (error) {
+    output.textContent = `通信与时钟检查失败：${error.message}`;
+    output.dataset.level = 'fail';
     throw error;
   }
 }
@@ -1646,18 +1730,62 @@ function packRegReq(op) {
   };
 }
 
-async function sendRegReq(req, timeoutMs = 3000) {
+function sendRegReq(request, timeoutMs = 3000) {
+  const req = { ...request };
+  const transport = state.transport;
+  const revision = state.regRequestRevision;
+  const connection = transport === 'usb' ? state.usb : state.chars.regReq;
+  const task = state.regRequestQueue.then(async () => {
+    if (revision !== state.regRequestRevision || state.transport !== transport || connection !== (transport === 'usb' ? state.usb : state.chars.regReq)) {
+      throw new Error('Register request cancelled: the connection changed.');
+    }
+    const isWrite = req.op === REG.WRITE || req.op === REG.UPDATE_BITS;
+    try {
+      return await executeRegReq(req, timeoutMs);
+    } catch (error) {
+      if (transport === 'usb' && revision === state.regRequestRevision) state.regRequestRevision += 1;
+      throw error;
+    } finally {
+      // USB enforces this at the physical write. BLE must also settle before the next request.
+      if (transport === 'bluetooth' && req.target === 1 && isWrite) await delay(ASC_WRITE_DELAY_MS);
+    }
+  });
+  state.regRequestQueue = task.catch(() => {});
+  return task;
+}
+
+async function executeRegReq(req, timeoutMs) {
   const seq = state.regSeq++ & 0xff;
   if (state.transport === 'usb') {
     validateUsbRegisterRequest(req);
     if (!state.usb?.connected) throw new Error('USB 连接已失效，请重新连接设备。');
     try {
-      const response = await state.usb.register(req);
+      const client = state.usb;
+      const response = await client.register(req);
+      if (req.op !== REG.READ && req.addr !== 0x08 && response.status === REG.OK) {
+        try {
+          const readback = await client.register({ target: 1, op: REG.READ, width: 2, addr: req.addr, value: 0, mask: 0xffff });
+          const mask = req.op === REG.UPDATE_BITS ? req.mask : 0xffff;
+          if (readback.status !== REG.OK || (readback.value & mask) !== (req.value & mask)) {
+            const error = new Error(`USB write readback mismatch at ${hex(req.addr, 2)}: expected ${hex(req.value, 4)}, read ${hex(readback.value, 4)}, mask ${hex(mask, 4)}. Batch stopped; write was not retried.`);
+            error.code = 'READBACK_MISMATCH';
+            error.details = { register: req.addr, expected: req.value, actual: readback.value, mask };
+            throw error;
+          }
+          response.verified = true;
+          log(`USB write verified: ${hex(req.addr, 2)} = ${hex(readback.value, 4)} (settle ${ASC_WRITE_DELAY_MS} ms)`);
+        } catch (error) {
+          error.writeAcknowledged = true;
+          error.register = req.addr;
+          throw error;
+        }
+      }
       const result = { ...response, seq };
       $('regResult').textContent = formatRegRsp(result);
       return result;
     } catch (error) {
-      if (!state.usb.connected) {
+      $('regResult').textContent = `Register ${hex(req.addr, 2)} failed: ${error.message}`;
+      if (!state.usb?.connected) {
         setConnected(false);
         setUsbStatus(error.message, 'fail');
       }
@@ -1672,6 +1800,7 @@ async function sendRegReq(req, timeoutMs = 3000) {
     }, timeoutMs);
     state.pendingReg.set(seq, { resolve, reject, timer });
   });
+  response.catch(() => {});
 
   try {
     await state.chars.regReq.writeValueWithResponse(buffer);
@@ -1690,14 +1819,6 @@ async function regCommand(op) {
   const rsp = await sendRegReq(packRegReq(op));
   if (rsp.status !== REG.OK) {
     throw new Error(`寄存器操作失败：${regStatusName(rsp.status)}`);
-  }
-  if (state.transport === 'usb' && op !== REG.READ && rsp.addr !== 0x08) {
-    const readback = await sendRegReq({ target: 1, op: REG.READ, width: 2, addr: rsp.addr, value: 0, mask: 0xffff });
-    const mask = op === REG.UPDATE_BITS ? rsp.mask : 0xffff;
-    if (readback.status !== REG.OK || (readback.value & mask) !== (rsp.value & mask)) {
-      throw new Error(`USB write readback mismatch at ${hex(rsp.addr, 2)}: expected ${hex(rsp.value, 4)}, read ${hex(readback.value, 4)}`);
-    }
-    log(`USB write verified: ${hex(rsp.addr, 2)} = ${hex(readback.value, 4)}`);
   }
   await readStatus();
   return rsp;
@@ -1923,14 +2044,24 @@ async function writeChannelRegisters(channel) {
   setChannelSummary(channel, `正在按位域掩码写入 ${label} 寄存器…`, 'running');
 
   for (const entry of plan) {
-    const response = await sendRegReq({
-      target: 1,
-      op: REG.UPDATE_BITS,
-      width: 2,
-      addr: entry.addr,
-      value: entry.value,
-      mask: entry.mask,
-    });
+    let response;
+    try {
+      response = await sendRegReq({
+        target: 1,
+        op: REG.UPDATE_BITS,
+        width: 2,
+        addr: entry.addr,
+        value: entry.value,
+        mask: entry.mask,
+      });
+    } catch (error) {
+      appendChannelResult(channel, {
+        step: '掩码写入', name: entry.name, addr: hex(entry.addr, 2), mask: hex(entry.mask, 4),
+        expected: hex(entry.value, 4), actual: '--', status: '失败', note: error.message, pass: false,
+      });
+      setChannelSummary(channel, `${entry.name} [${hex(entry.addr, 2)}] failed: ${error.message}`, 'fail');
+      throw error;
+    }
     const accepted = response.status === REG.OK;
     appendChannelResult(channel, {
       step: '掩码写入', name: entry.name, addr: hex(entry.addr, 2), mask: hex(entry.mask, 4),
@@ -1944,7 +2075,12 @@ async function writeChannelRegisters(channel) {
     }
   }
 
-  await readChannelRegisters(channel, { clear: false, expectedPlan: plan, skipPowerOn: true });
+  try {
+    await readChannelRegisters(channel, { clear: false, expectedPlan: plan, skipPowerOn: true });
+  } catch (error) {
+    setChannelSummary(channel, `${label} readback failed: ${error.message}`, 'fail');
+    throw error;
+  }
 }
 
 function exportChannelResults(channel) {
@@ -2263,35 +2399,84 @@ async function writeFrequencyControl() {
 
   const plan = getFrequencyRegisterPlan();
   const planByAddress = new Map(plan.map((entry) => [entry.addr, entry]));
+  const targetClock = inspectAscClockRegisters(new Map(plan.map((entry) => [entry.addr, entry.value])));
+  if (targetClock.warnings.length) {
+    const message = `Clock configuration rejected: ${targetClock.warnings.join('; ')}`;
+    setFrequencySummary(message, 'fail');
+    throw new Error(message);
+  }
   clearFrequencyResults();
   await maybePowerOnForFrequencyControl();
   setFrequencySummary('正在按安全顺序写入时钟与频率位域…', 'running');
 
-  for (const addr of FREQUENCY_WRITE_ORDER) {
-    const entry = planByAddress.get(addr);
-    const response = await sendRegReq({
-      target: 1,
-      op: REG.UPDATE_BITS,
-      width: 2,
-      addr: entry.addr,
-      value: entry.value,
-      mask: entry.mask,
-    });
-    const accepted = response.status === REG.OK;
-    appendFrequencyResult({
-      step: '掩码写入', name: entry.name, addr: hex(entry.addr, 2), mask: hex(entry.mask, 4),
-      expected: hex(entry.value, 4), actual: accepted ? hex(response.value, 4) : '--',
-      status: accepted ? '已接受' : regStatusName(response.status),
-      note: accepted ? entry.detail : 'REG_REQ 更新失败', pass: accepted,
-    });
-    if (!accepted) {
-      setFrequencySummary(`${entry.name} 写入失败，未继续后续寄存器。`, 'fail');
-      return;
+  const applyEntry = async (entry, step = '掩码写入') => {
+    try {
+      const response = await sendRegReq({
+        target: 1, op: REG.UPDATE_BITS, width: 2,
+        addr: entry.addr, value: entry.value, mask: entry.mask,
+      });
+      if (response.status !== REG.OK) {
+        throw new Error(`Register update failed: ${regStatusName(response.status)}`);
+      }
+      if (!response.verified) {
+        const readback = await sendRegReq({ target: 1, op: REG.READ, width: 2, addr: entry.addr, value: 0, mask: 0xffff });
+        if (readback.status !== REG.OK || (readback.value & entry.mask) !== (entry.value & entry.mask)) {
+          throw new Error(`Clock write readback mismatch at ${hex(entry.addr, 2)}; batch stopped without retrying the write.`);
+        }
+      }
+      appendFrequencyResult({
+        step, name: entry.name, addr: hex(entry.addr, 2), mask: hex(entry.mask, 4),
+        expected: hex(entry.value, 4), actual: hex(response.value, 4), status: '已校验',
+        note: entry.detail, pass: true,
+      });
+    } catch (error) {
+      appendFrequencyResult({
+        step, name: entry.name, addr: hex(entry.addr, 2), mask: hex(entry.mask, 4),
+        expected: hex(entry.value, 4), actual: '--', status: '失败', note: error.message, pass: false,
+      });
+      setFrequencySummary(`${entry.name} [${hex(entry.addr, 2)}] failed: ${error.message}`, 'fail');
+      throw error;
     }
-    if (entry.addr === 0x06) await delay(1);
+  };
+
+  const currentClock = new Map();
+  try {
+    for (const addr of [0x02, 0x04, 0x06]) {
+      const response = await sendRegReq({ target: 1, op: REG.READ, width: 2, addr, value: 0, mask: 0xffff });
+      if (response.status !== REG.OK) throw new Error(`Clock register ${hex(addr, 2)} preflight read failed`);
+      currentClock.set(addr, response.value);
+    }
+  } catch (error) {
+    setFrequencySummary(`Clock preflight failed before writing: ${error.message}`, 'fail');
+    throw error;
   }
 
-  await readFrequencyControl({ clear: false, expectedPlan: plan, skipPowerOn: true });
+  // Keep a live HSI source throughout PLL programming and main-source handover.
+  // Disabling a source before switching away from it can stop the device clock.
+  if (!(currentClock.get(0x06) & 1)) {
+    await applyEntry({ ...planByAddress.get(0x06), value: 1, mask: 1, detail: '先使能 HSI，保留当前调谐位。' }, '时钟预备');
+  }
+  if (currentClock.get(0x02) & 1) {
+    await applyEntry({ ...planByAddress.get(0x02), value: 0, mask: 1, detail: '暂时切换主时钟到已使能的 HSI。' }, '时钟预备');
+  }
+  const targetClockInput = planByAddress.get(0x02).value & 0x4000;
+  if ((currentClock.get(0x02) & 0x4000) !== targetClockInput) {
+    await applyEntry({ ...planByAddress.get(0x02), value: targetClockInput, mask: 0x4000, detail: '主时钟使用 HSI 时预先选择 PLL 输入，等待稳定后再配置 PLL。' }, '时钟预备');
+  }
+  for (const addr of FREQUENCY_WRITE_ORDER) {
+    const entry = planByAddress.get(addr);
+    await applyEntry(addr === 0x06 ? { ...entry, value: entry.value | 1 } : entry);
+  }
+  if (!(planByAddress.get(0x06).value & 1)) {
+    await applyEntry({ ...planByAddress.get(0x06), value: 0, mask: 1, detail: '目标主时钟已切换，最后关闭不再依赖的 HSI。' }, '时钟收尾');
+  }
+
+  try {
+    await readFrequencyControl({ clear: false, expectedPlan: plan, skipPowerOn: true });
+  } catch (error) {
+    setFrequencySummary(`Clock readback failed: ${error.message}`, 'fail');
+    throw error;
+  }
 }
 
 function exportFrequencyResults() {
@@ -2475,14 +2660,24 @@ async function writePowerControl() {
   clearPowerResults();
   await maybePowerOnForPowerControl();
   setPowerSummary('正在写入五个独立功耗字段…', 'running');
-  const response = await sendRegReq({
-    target: 1,
-    op: REG.UPDATE_BITS,
-    width: 2,
-    addr: plan.addr,
-    value: plan.value,
-    mask: plan.mask,
-  });
+  let response;
+  try {
+    response = await sendRegReq({
+      target: 1,
+      op: REG.UPDATE_BITS,
+      width: 2,
+      addr: plan.addr,
+      value: plan.value,
+      mask: plan.mask,
+    });
+  } catch (error) {
+    appendPowerResult({
+      step: '掩码写入', name: plan.name, addr: hex(plan.addr, 2), mask: hex(plan.mask, 4),
+      expected: hex(plan.value, 4), actual: '--', status: '失败', note: error.message, pass: false,
+    });
+    setPowerSummary(`PW_CTRL [${hex(plan.addr, 2)}] failed: ${error.message}`, 'fail');
+    throw error;
+  }
 
   const accepted = response.status === REG.OK;
   appendPowerResult({
@@ -2501,7 +2696,12 @@ async function writePowerControl() {
     return;
   }
 
-  await readPowerControl({ clear: false, expectedPlan: plan, skipPowerOn: true });
+  try {
+    await readPowerControl({ clear: false, expectedPlan: plan, skipPowerOn: true });
+  } catch (error) {
+    setPowerSummary(`PW_CTRL readback failed: ${error.message}`, 'fail');
+    throw error;
+  }
 }
 
 function exportPowerResults() {
@@ -2705,10 +2905,15 @@ async function runAscRegisterWriteVerify({ clear = true } = {}) {
     });
   } catch (error) {
     operationError = error;
+    if ((error.writeAcknowledged && error.register === addr)
+      || (error.details?.operation === 'write' && error.details.register === addr)) wrote = true;
     throw error;
   } finally {
     if (originalKnown && wrote) {
       try {
+        if (state.transport === 'usb' && !state.usb?.connected) {
+          throw new Error('USB disconnected after the test write; reconnect and check the original register value before continuing.');
+        }
         const restoreRsp = await sendRegReq({
           target: 1,
           op: REG.UPDATE_BITS,
@@ -3472,6 +3677,7 @@ function bindUi() {
   $('transportMode').addEventListener('change', () => run(changeTransport));
   $('connectBtn').addEventListener('click', () => run(connect));
   $('disconnectBtn').addEventListener('click', () => run(disconnect));
+  $('usbCheckBtn').addEventListener('click', () => run(checkUsbCommunicationClock));
   $('refreshBtn').addEventListener('click', () => run(readStatus));
   $('readConfigBtn').addEventListener('click', () => run(readConfig));
   $('writeConfigBtn').addEventListener('click', () => run(writeConfig));
