@@ -203,6 +203,119 @@ class ScopeSettingsTests(unittest.TestCase):
                 self.assertEqual(reader.commands, ['*IDN?', ':TIMebase:MAIN:SCALe?', ':TIMebase:VERNier?'])
                 self.assertEqual(not result['mismatches'], matches)
 
+    def t06_probe_command(self, ratios=(10, 10, 1, 1)):
+        return {'type': 't06-setup', 'timebaseSeconds': 80e-6,
+                'channels': [{'channel': number, 'scaleVolts': .5 if number < 3 else 1,
+                              'offsetVolts': -2.7 if number < 3 else -2.6,
+                              **({'probeRatio': ratios[number - 1]} if ratios is not None else {})}
+                             for number in range(1, 5)],
+                'trigger': {'sourceChannel': 1, 'slope': 'rising', 'levelVolts': 2.7}}
+
+    def t06_probe_replies(self, ratios=(10, 10, 1, 1)):
+        replies = ['RIGOL TECHNOLOGIES,MHO5054,SIM,1.0', '8e-5', '1', '1', '1', '1']
+        for number, ratio in enumerate(ratios, 1):
+            replies += [str(.5 if number < 3 else 1), str(-2.7 if number < 3 else -2.6), str(ratio)]
+        replies += ['CHAN1', 'POS', 'EDGE', 'DC', '2.7']
+        return ('\n'.join(replies) + '\n').encode('ascii')
+
+    def test_t06_setup_supports_independent_probe_ratios_and_records_actual_values(self):
+        identity = b'RIGOL TECHNOLOGIES,MHO5054,SIM,1.0\n'
+        writer = ScpiConnection(identity)
+        reader = ScpiConnection(self.t06_probe_replies())
+        command = self.t06_probe_command()
+        with patch('scope_bridge.socket.create_connection', side_effect=[writer, reader]), \
+                patch.object(writer, 'shutdown', create=True), patch('scope_bridge.time.sleep'):
+            result = RigolScope('127.0.0.1', 5025).configure(command, t06=True)
+        self.assertEqual(result['mismatches'], [])
+        self.assertEqual([channel['probeRatio'] for channel in result['settings']['channels']], [10, 10, 1, 1])
+        for number, ratio in enumerate((10, 10, 1, 1), 1):
+            probe = f':CHANnel{number}:PROBe {ratio}'
+            scale = f':CHANnel{number}:SCALe {0.5 if number < 3 else 1:g}'
+            self.assertEqual(writer.commands.count(probe), 1)
+            self.assertLess(writer.commands.index(probe), writer.commands.index(scale))
+        self.assertTrue(all(text.endswith('?') for text in reader.commands))
+        self.assertEqual(command['channels'][2]['probeRatio'], 1)
+
+    def test_t06_setup_omitted_probe_ratios_keep_legacy_times_ten_default(self):
+        identity = b'RIGOL TECHNOLOGIES,MHO5054,SIM,1.0\n'
+        writer = ScpiConnection(identity)
+        reader = ScpiConnection(self.t06_probe_replies((10, 10, 10, 10)))
+        command = self.t06_probe_command(None)
+        with patch('scope_bridge.socket.create_connection', side_effect=[writer, reader]), \
+                patch.object(writer, 'shutdown', create=True), patch('scope_bridge.time.sleep'):
+            result = RigolScope('127.0.0.1', 5025).configure(command, t06=True)
+        self.assertEqual(result['mismatches'], [])
+        for number in range(1, 5):
+            self.assertIn(f':CHANnel{number}:PROBe 10', writer.commands)
+        self.assertNotIn('probeRatio', command['channels'][0])
+
+    def test_vout_setup_disables_unused_channel_and_verifies_exact_enabled_set(self):
+        identity = b'RIGOL TECHNOLOGIES,MHO5054,SIM,1.0\n'
+        for actual_fourth in ('0', '1'):
+            with self.subTest(actual_fourth=actual_fourth):
+                command = self.t06_probe_command()
+                command['channels'] = command['channels'][:3]
+                command['enabledChannels'] = [1, 2, 3]
+                replies = ['RIGOL TECHNOLOGIES,MHO5054,SIM,1.0', '8e-5', '1', '1', '1', actual_fourth]
+                for number in (1, 2, 3):
+                    replies += [str(.5 if number < 3 else 1), str(-2.7 if number < 3 else -2.6), str(10 if number < 3 else 1)]
+                replies += ['CHAN1', 'POS', 'EDGE', 'DC', '2.7']
+                writer = ScpiConnection(identity)
+                reader = ScpiConnection(('\n'.join(replies) + '\n').encode())
+                with (patch('scope_bridge.socket.create_connection', side_effect=[writer, reader]),
+                      patch.object(writer, 'shutdown', create=True), patch('scope_bridge.time.sleep')):
+                    result = RigolScope('127.0.0.1', 5025).configure(command, t06=True)
+                self.assertIn(':CHANnel4:DISPlay OFF', writer.commands)
+                self.assertNotIn(':CHANnel4:DISPlay ON', writer.commands)
+                self.assertEqual([entry['channel'] for entry in result['settings']['channels']], [1, 2, 3])
+                self.assertNotIn(':CHANnel4:PROBe?', reader.commands)
+                self.assertEqual(bool(result['mismatches']), actual_fourth == '1')
+
+    def test_explicit_enabled_channels_reject_mismatched_or_ambiguous_set_before_io(self):
+        for enabled in ([1, 2, 3], [1, 1, 2, 3], [3, 2, 1, 4], [True, 2, 3, 4], []):
+            with self.subTest(enabled=enabled), patch('scope_bridge.socket.create_connection') as connect:
+                command = self.t06_probe_command()
+                command['enabledChannels'] = enabled
+                with self.assertRaisesRegex(ValueError, 'Enabled scope channels'):
+                    RigolScope('127.0.0.1', 5025).configure(command, t06=True)
+                connect.assert_not_called()
+
+    def test_t06_probe_settle_retries_readback_without_replaying_writes(self):
+        identity = b'RIGOL TECHNOLOGIES,MHO5054,SIM,1.0\n'
+        writer = ScpiConnection(identity)
+        first = ScpiConnection(self.t06_probe_replies((10, 10, 10, 1)))
+        second = ScpiConnection(self.t06_probe_replies((10, 10, 1, 1)))
+        with patch('scope_bridge.socket.create_connection', side_effect=[writer, first, second]) as connect, \
+                patch.object(writer, 'shutdown', create=True), patch('scope_bridge.time.sleep') as settle:
+            result = RigolScope('127.0.0.1', 5025).configure(self.t06_probe_command(), t06=True)
+        self.assertEqual(result['mismatches'], [])
+        self.assertEqual(connect.call_count, 3)
+        self.assertEqual(writer.commands.count(':CHANnel3:PROBe 1'), 1)
+        self.assertEqual(settle.call_count, 2)
+        self.assertTrue(all(command.endswith('?') for command in first.commands + second.commands))
+
+    def test_t06_refused_probe_ratio_stops_after_configured_attempt_count(self):
+        import scope_bridge
+        identity = b'RIGOL TECHNOLOGIES,MHO5054,SIM,1.0\n'
+        writer = ScpiConnection(identity)
+        readers = [ScpiConnection(self.t06_probe_replies((10, 10, 10, 1)))
+                   for _ in range(scope_bridge.SCOPE_CONFIG_VERIFY_ATTEMPTS)]
+        with patch('scope_bridge.socket.create_connection', side_effect=[writer, *readers]) as connect, \
+                patch.object(writer, 'shutdown', create=True), patch('scope_bridge.time.sleep'):
+            result = RigolScope('127.0.0.1', 5025).configure(self.t06_probe_command(), t06=True)
+        self.assertEqual(connect.call_count, 1 + scope_bridge.SCOPE_CONFIG_VERIFY_ATTEMPTS)
+        self.assertEqual(result['settings']['channels'][2]['probeRatio'], 10)
+        self.assertIn('CH3 probe ratio requested ×1, read ×10 (oscilloscope input channel)', result['mismatches'])
+        self.assertEqual(writer.commands.count(':CHANnel3:PROBe 1'), 1)
+
+    def test_t06_invalid_probe_ratio_is_rejected_before_scope_connection(self):
+        with patch('scope_bridge.socket.create_connection') as connect:
+            for ratio in (None, 0, 2, 20, True, 1.0, '10'):
+                command = self.t06_probe_command((10, 10, ratio, 10))
+                with self.subTest(ratio=ratio), self.assertRaisesRegex(ValueError, 'CH3 probe ratio'):
+                    RigolScope('127.0.0.1', 5025).configure(command, t06=True)
+            connect.assert_not_called()
+
     def test_instrument_rounding_is_reported_with_actual_values(self):
         result, _ = self.invoke(
             {'type': 'apply', 'channel': 2, 'scaleVolts': 0.023, 'offsetVolts': 0},

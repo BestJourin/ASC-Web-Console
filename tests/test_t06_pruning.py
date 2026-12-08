@@ -1,6 +1,6 @@
 import unittest
 
-from t06_pruning import (DEFAULT_PRUNING_POLICY, job_pruning, pruning_policy,
+from asc_test.automation.t06_pruning import (DEFAULT_PRUNING_POLICY, job_pruning, pruning_policy,
                          pruning_state, pulse_evidence, tail_pruning, validate_pruned_completion)
 
 

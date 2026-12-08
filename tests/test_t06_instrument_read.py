@@ -11,9 +11,9 @@ from unittest.mock import Mock, patch
 import test_t06_baseline as baseline_tests
 import test_scope_bridge as scope_tests
 from scope_bridge import RigolGenerator, RigolScope, SiglentSupply
-from t06_instrument_read import (INSTRUMENT_READ_ATTEMPTS, InstrumentReadError,
+from asc_test.automation.t06_instrument_read import (INSTRUMENT_READ_ATTEMPTS, InstrumentReadError,
                                  retry_instrument_read)
-from threshold_encoding import THRESHOLD_ENCODING
+from asc_test.automation.threshold_encoding import THRESHOLD_ENCODING
 
 
 class InstrumentReadRetryTests(unittest.TestCase):
@@ -22,7 +22,7 @@ class InstrumentReadRetryTests(unittest.TestCase):
         read = Mock(side_effect=[TimeoutError('voltage timed out'),
                                  EOFError('connection closed'), wanted])
         notices = []
-        with patch('t06_instrument_read.time.sleep') as sleep:
+        with patch('asc_test.automation.t06_instrument_read.time.sleep') as sleep:
             actual = retry_instrument_read(read, operation='SPD3303X CH1 measurements',
                 on_retry=lambda **fields: notices.append(fields))
         self.assertIs(actual, wanted)
@@ -37,7 +37,7 @@ class InstrumentReadRetryTests(unittest.TestCase):
         self.assertEqual(INSTRUMENT_READ_ATTEMPTS, 6)
         read = Mock(side_effect=TimeoutError('response to MEASure:CURRent? CH1 timed out'))
         notices = []
-        with patch('t06_instrument_read.time.sleep'):
+        with patch('asc_test.automation.t06_instrument_read.time.sleep'):
             with self.assertRaises(InstrumentReadError) as caught:
                 retry_instrument_read(read, operation='SPD3303X CH1 output measurements',
                     on_retry=lambda **fields: notices.append(fields))
@@ -54,7 +54,7 @@ class InstrumentReadRetryTests(unittest.TestCase):
                       PermissionError('cannot save metadata')):
             with self.subTest(error=type(error).__name__):
                 read = Mock(side_effect=error)
-                with patch('t06_instrument_read.time.sleep') as sleep:
+                with patch('asc_test.automation.t06_instrument_read.time.sleep') as sleep:
                     with self.assertRaises(type(error)) as caught:
                         retry_instrument_read(read, operation='SPD3303X output')
                 self.assertIs(caught.exception, error)
@@ -80,7 +80,7 @@ class InstrumentReadRetryTests(unittest.TestCase):
             with closing(Generator()) as generator:
                 return generator.snapshot()
 
-        with patch('t06_instrument_read.time.sleep'):
+        with patch('asc_test.automation.t06_instrument_read.time.sleep'):
             result = retry_instrument_read(read_once, operation='DG4102 snapshot')
         self.assertEqual(result, {'fresh': 1})
         self.assertEqual(len(made), 2)
@@ -172,7 +172,7 @@ class BaselineInstrumentReadRecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(RigolScope, 'capture_stopped', capture), \
                  patch.object(RigolGenerator, 'snapshot', snapshot), \
-                 patch('t06_instrument_read.time.sleep'):
+                 patch('asc_test.automation.t06_instrument_read.time.sleep'):
                 path, messages, _, commands = case.capture(Path(tmp), [0], {'type': 'finish'}, last_code=0)
             self.assertEqual(messages[-1]['state'], 'complete', messages[-3:])
             self.assertEqual(state['transfers'], 1, 'Read retry must preserve the already paused record')
@@ -220,8 +220,8 @@ class BaselineInstrumentReadRecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with patch.object(RigolScope, 'capture_stopped', capture), \
-                 patch('t06_baseline.retry_instrument_read', read), \
-                 patch('t06_instrument_read.time.sleep'):
+                 patch('asc_test.automation.t06_baseline.retry_instrument_read', read), \
+                 patch('asc_test.automation.t06_instrument_read.time.sleep'):
                 path, messages, _, _ = self.campaign_capture(case, Path(tmp), [1, 2])
             self.assertEqual(messages[-1]['state'], 'aborted', messages[-3:])
             self.assertGreaterEqual(state['transfers'], 2)
@@ -268,8 +268,8 @@ class BaselineInstrumentReadRecoveryTests(unittest.TestCase):
                 return retry_instrument_read(read_once, operation=operation, on_retry=on_retry)
 
             with patch.object(RigolScope, 'capture_stopped', capture), \
-                 patch('t06_baseline.retry_instrument_read', read), \
-                 patch('t06_instrument_read.time.sleep'):
+                 patch('asc_test.automation.t06_baseline.retry_instrument_read', read), \
+                 patch('asc_test.automation.t06_instrument_read.time.sleep'):
                 path, messages, _, _ = self.campaign_capture(case, root, [1, 2])
             self.assertEqual(messages[-1]['state'], 'error', messages[-3:])
             self.assertEqual(messages[-1]['completed'], 1)

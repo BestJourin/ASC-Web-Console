@@ -1,3 +1,0 @@
-git add .
-git commit -m "写一句本次修改说明"
-git push origin dev_auto_test

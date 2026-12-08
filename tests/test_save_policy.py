@@ -4,8 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import save_policy
-from t06_baseline import BaselineRun
+from asc_test.storage import save_policy
+from asc_test.automation.t06_baseline import BaselineRun
 from test_t06_storage_integration import CHIP, SCOPE, GENERATOR
 
 

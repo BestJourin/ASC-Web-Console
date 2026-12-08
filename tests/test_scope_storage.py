@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from run_storage import configure_storage, resolve_id
+from asc_test.storage.run_storage import configure_storage, resolve_id
 from scope_bridge import (ScopeCaptureStore, ScopeBridgeHandler, storage_health,
                           validate_startup_storage, latest_assessable_run, initialize_storage_for_service)
 import test_scope_bridge as capture_fixtures

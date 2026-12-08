@@ -11,11 +11,11 @@ from unittest.mock import patch
 
 from instrument_simulator import GeneratorSimulator, Simulator
 from scope_bridge import BridgeState, RigolGenerator, RigolScope
-from t06_baseline import WaveformReadError, scope_timebase, serve_t06, signal_slopes, triangle_slope
-from t06_threshold import assess_threshold, rising_crossings
-from threshold_encoding import LEGACY_THRESHOLD_ENCODING, THRESHOLD_ENCODING
-from t06_batch import BatchStore
-from t06_pruning import DEFAULT_PRUNING_POLICY
+from asc_test.automation.t06_baseline import WaveformReadError, scope_timebase, serve_t06, signal_slopes, triangle_slope
+from asc_test.analysis.t06_threshold import assess_threshold, rising_crossings
+from asc_test.automation.threshold_encoding import LEGACY_THRESHOLD_ENCODING, THRESHOLD_ENCODING
+from asc_test.automation.t06_batch import BatchStore
+from asc_test.automation.t06_pruning import DEFAULT_PRUNING_POLICY
 
 
 class T06ScopeSimulator(Simulator):
@@ -204,7 +204,7 @@ class T06BaselineTests(unittest.TestCase):
                 protocol=None, start_code=0, encoding=None, sampling_policy=None,
                 dynamic_sampling=False, max_sample_rate=2_000_000_000, sampling_interval_provider=None,
                 batch_mode=False, batch_pruning_policy=None, campaign_job_index=None, batch_profile=None,
-                timebase_readback_provider=None):
+                timebase_readback_provider=None, chip_channel=1):
         scope = T06ScopeSimulator()
         scope.differential_vpp = amplitude
         scope.interval = sample_interval
@@ -225,6 +225,8 @@ class T06BaselineTests(unittest.TestCase):
         generator_address = self.instrument(generator.execute)
         bridge = BridgeState('127.0.0.1', scope_address['port'], 1000, [], '', root)
         initial = {'ch1Ctrl': 0x010d, 'glbCtrl0': 0x040c, 'glbCtrl1': 0}
+        if chip_channel != 1:
+            initial['chipChannel'] = chip_channel
         if settings is None:
             settings = {'gainCode': 3, 'vrhMode': 0, 'frequencyHz': 1000, 'amplitudeVpp': 4.5}
         scope_settings = {**scope_address, 'channels': [
@@ -238,6 +240,8 @@ class T06BaselineTests(unittest.TestCase):
         start = {'type': 'start', 'protocol': 7, 'startCode': 0, 'endCode': last_code, 'chip': initial,
                  'settings': settings, 'scope': scope_settings,
                  'generator': {**generator_address, 'channel': 1, 'load': 'INF'}}
+        if chip_channel != 1:
+            start['chipChannel'] = chip_channel
         scope.frequency = settings['frequencyHz']
         chip = {**initial, 'ch1Ctrl': 0x0101 | (settings['gainCode'] << 2),
                 'glbCtrl0': 0x040c | (settings['vrhMode'] << 11)}
@@ -303,13 +307,13 @@ class T06BaselineTests(unittest.TestCase):
         client = ScriptedClient([*commands, terminal], timeline=scope.timeline)
         clock = SimpleNamespace(time=time.time, monotonic=time.monotonic,
                                 sleep=lambda seconds: scope.timeline.append(seconds))
-        with patch('t06_baseline.time', clock):
+        with patch('asc_test.automation.t06_baseline.time', clock):
             serve_t06(client, bridge, RigolScope, RigolGenerator, 'test-build',
                       supply_class=supply_class if batch_mode else None)
         self.assertFalse(bridge.scope_control_lock.locked())
         self.assertFalse(bridge.generator_control_lock.locked())
-        path, = root.glob('*_T06_CH1_baseline')
-        self.assertRegex(path.name, r'^\d{8}_\d{6}_\d{6}_T06_CH1_baseline$')
+        path, = root.glob(f'*_T06_CH{chip_channel}_baseline')
+        self.assertRegex(path.name, rf'^\d{{8}}_\d{{6}}_\d{{6}}_T06_CH{chip_channel}_baseline$')
         self.timeline = scope.timeline
         self.final_scope_status = scope.trigger_status
         self.bridge = bridge
@@ -318,7 +322,7 @@ class T06BaselineTests(unittest.TestCase):
     def resume_request(self, commands, scope_class=RigolScope, generator_class=RigolGenerator):
         client = ScriptedClient(commands)
         clock = SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=lambda _: None)
-        with patch('t06_baseline.time', clock):
+        with patch('asc_test.automation.t06_baseline.time', clock):
             serve_t06(client, self.bridge, scope_class, generator_class, 'resume-build')
         self.assertFalse(self.bridge.scope_control_lock.locked())
         self.assertFalse(self.bridge.generator_control_lock.locked())
@@ -589,7 +593,7 @@ class T06BaselineTests(unittest.TestCase):
             self.assertTrue(any(m.get('phase') == 'sampling-limited' for m in messages))
 
     def test_rejected_fine_timebase_restores_verified_setting_and_saves_fresh_two_cycles(self):
-        with tempfile.TemporaryDirectory() as tmp, patch('t06_baseline.scope_timebase', return_value=640e-6):
+        with tempfile.TemporaryDirectory() as tmp, patch('asc_test.automation.t06_baseline.scope_timebase', return_value=640e-6):
             path, messages, scope, _ = self.sampling_capture(Path(tmp), 250, steps=(1, 2),
                 sampling_interval_provider=lambda _scale: 1e-7,
                 timebase_readback_provider=lambda requested: 500e-6 if requested == 512e-6 else requested)
@@ -633,7 +637,7 @@ class T06BaselineTests(unittest.TestCase):
     def test_rejected_fine_timebase_requires_successful_restore_and_two_raw_periods(self):
         for fail_restore in (True, False):
             with self.subTest(fail_restore=fail_restore), tempfile.TemporaryDirectory() as tmp, \
-                    patch('t06_baseline.scope_timebase', return_value=640e-6):
+                    patch('asc_test.automation.t06_baseline.scope_timebase', return_value=640e-6):
                 probe_rejected = False
 
                 def readback(requested):
@@ -670,7 +674,7 @@ class T06BaselineTests(unittest.TestCase):
             self.assertEqual(manifest['scopeReadback']['timebaseSeconds'], manifest['scopeTimebaseSeconds'])
 
     def test_analysis_exception_saves_raw_screenshot_and_proceeds_to_next_threshold(self):
-        with tempfile.TemporaryDirectory() as tmp, patch('t06_baseline.assess_threshold', side_effect=ValueError('analysis fault')):
+        with tempfile.TemporaryDirectory() as tmp, patch('asc_test.automation.t06_baseline.assess_threshold', side_effect=ValueError('analysis fault')):
             path, messages, _, _ = self.capture(Path(tmp), [0, 1], {'type': 'finish'})
             self.assertEqual(messages[-1]['state'], 'complete', messages)
             manifest = json.loads((path / 'run.json').read_text())
@@ -1019,7 +1023,7 @@ class T06BaselineTests(unittest.TestCase):
                     self.assertAlmostEqual(float(rows[-1]['time_s']), 0.0009999)
 
     def test_screenshot_timeout_retries_and_saves_paused_frame(self):
-        with tempfile.TemporaryDirectory() as tmp, patch('t06_baseline.SCOPE_SCREENSHOT_TIMEOUT_SECONDS', 0.1):
+        with tempfile.TemporaryDirectory() as tmp, patch('asc_test.automation.t06_baseline.SCOPE_SCREENSHOT_TIMEOUT_SECONDS', 0.1):
             path, messages, scope, _ = self.capture(Path(tmp), [0], {'type': 'abort'}, screenshot_timeouts=3)
             self.assertEqual(messages[-1]['completed'], 1)
             self.assertEqual(scope.count(':DISPlay:DATA? JPG'), 4)
@@ -1031,7 +1035,7 @@ class T06BaselineTests(unittest.TestCase):
             self.assertEqual(len(list(folder.glob('CH*.csv'))), 4)
 
     def test_repeated_screenshot_timeout_keeps_all_waveforms_and_assessment(self):
-        with tempfile.TemporaryDirectory() as tmp, patch('t06_baseline.SCOPE_SCREENSHOT_TIMEOUT_SECONDS', 0.1):
+        with tempfile.TemporaryDirectory() as tmp, patch('asc_test.automation.t06_baseline.SCOPE_SCREENSHOT_TIMEOUT_SECONDS', 0.1):
             path, messages, scope, _ = self.capture(Path(tmp), [0], {'type': 'abort'}, screenshot_timeouts=4)
             self.assertEqual(messages[-1]['completed'], 1)
             self.assertEqual(scope.count(':DISPlay:DATA? JPG'), 4)
@@ -1358,7 +1362,7 @@ class T06BaselineTests(unittest.TestCase):
                 fit['status'] = 'insufficient-coverage'
             return assessment
 
-        with tempfile.TemporaryDirectory() as tmp, patch('t06_baseline.assess_threshold', no_usable_fit):
+        with tempfile.TemporaryDirectory() as tmp, patch('asc_test.automation.t06_baseline.assess_threshold', no_usable_fit):
             path, messages, _, _ = self.capture(Path(tmp), [0], {'type': 'abort'})
             self.assertEqual(messages[-1]['completed'], 1)
             capture = json.loads((path / 'code_00_0008mV' / 'capture.json').read_text(encoding='utf-8'))
@@ -1404,7 +1408,7 @@ class T06BaselineTests(unittest.TestCase):
         def assess_without_events(differential, up_output, down_output, interval, frequency):
             return assess_threshold(differential, [0] * len(up_output), [0] * len(down_output), interval, frequency)
 
-        with tempfile.TemporaryDirectory() as tmp, patch('t06_baseline.assess_threshold', assess_without_events):
+        with tempfile.TemporaryDirectory() as tmp, patch('asc_test.automation.t06_baseline.assess_threshold', assess_without_events):
             path, messages, _, _ = self.capture(Path(tmp), [0, 1], {'type': 'finish'})
             self.assertEqual(messages[-1]['state'], 'complete')
             self.assertEqual(self.final_scope_status, 'RUN')

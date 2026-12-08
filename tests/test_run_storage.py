@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-import run_storage as storage
+from asc_test.storage import run_storage as storage
 
 
 BATCH = "20261130_104406_381949_T06_batch"
@@ -271,13 +271,13 @@ class StorageTests(unittest.TestCase):
 
     def test_crossprocess_creation_preserves_all_index_entries(self):
         self.managed()
-        code = ("import run_storage as s,sys; "
+        code = ("import sys; from asc_test.storage import run_storage as s; "
                 "s.create_run_path(sys.argv[1], sys.argv[2], "
                 "{'testItem':'T06_CH1_baseline','settings':{'gainCode':0}})")
         identities = [f"20261130_1159{number:02d}_123456_T06_CH1_baseline" for number in range(4)]
         processes = [subprocess.Popen([sys.executable, "-c", code, str(self.root), identity],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       cwd=Path(storage.__file__).parent) for identity in identities]
+                       cwd=Path(__file__).resolve().parents[1]) for identity in identities]
         for process in processes:
             output, errors = process.communicate(timeout=20)
             self.assertEqual(process.returncode, 0, (output, errors))

@@ -15,10 +15,10 @@ const defaultScopeSettings = {
   ip: '192.168.110.10', port: 5025,
   memoryDepth: 100000,
   channels: [
-    { channel: 1, scaleVolts: 0.5, offsetVolts: -2.7 },
-    { channel: 2, scaleVolts: 0.5, offsetVolts: -2.7 },
-    { channel: 3, scaleVolts: 1, offsetVolts: -2.6 },
-    { channel: 4, scaleVolts: 1, offsetVolts: -2.6 },
+    { channel: 1, scaleVolts: 0.5, offsetVolts: -2.7, probeRatio: 10 },
+    { channel: 2, scaleVolts: 0.5, offsetVolts: -2.7, probeRatio: 10 },
+    { channel: 3, scaleVolts: 1, offsetVolts: -2.6, probeRatio: 10 },
+    { channel: 4, scaleVolts: 1, offsetVolts: -2.6, probeRatio: 10 },
   ],
   trigger: { sourceChannel: 1, slope: 'rising', levelVolts: null },
 };
@@ -76,6 +76,11 @@ async function fixture(browser, startMv, endMv, chipConnected = true, storage = 
   assert.equal(await page.locator('#t06AmplitudeVpp').inputValue(), '3');
   assert.equal(await page.locator('#t06GainCode').inputValue(), '3');
   assert.equal(await page.locator('#t06VrhMode').inputValue(), '0');
+  assert.equal(await page.locator('#t06ChipChannel').inputValue(), '1');
+  assert.equal(await page.locator('#t06PruningEnabled').isChecked(), false);
+  for (const channel of [1, 2, 3, 4]) {
+    assert.equal(await page.locator('#t06ScopeCh' + channel + 'ProbeRatio').inputValue(), '10');
+  }
   assert.equal(await page.locator('#t06ConditionsTitle').textContent(), 'Run conditions');
   assert.match(await page.locator('#t06ConditionsSummary').textContent(), /PGA 0x3 · 1×.*VRH 00b · Internal reference [(]default[)].*Frequency 1,000 Hz.*Differential amplitude 3 Vpp/);
   assert.match(await page.locator('#t06SignalSlope').textContent(), /Theoretical rising slope.*source setpoint.*6,000 V\/s = 6 mV\/µs/);
@@ -98,7 +103,9 @@ async function fixture(browser, startMv, endMv, chipConnected = true, storage = 
   await page.evaluate((connected) => {
     state.server = { connected };
     state.chars.regReq = connected ? {} : null;
-    window.t06MockRegisters = new Map([[0x00, 0x040c], [0x02, 0x0040], [0x16, 0x010d], [0x18, 0], [0x38, 0xb6db]]);
+    window.t06MockRegisters = new Map([[0x00, 0x040c], [0x02, 0x0040],
+      [0x0e, 0x010d], [0x16, 0x010d], [0x1e, 0x010d], [0x26, 0x010d],
+      [0x18, 0], [0x38, 0xb6db]]);
     window.t06MockWrites = [];
     sendRegReq = async ({ target, op, addr, mask, value }) => {
       const previous = window.t06MockRegisters.get(addr);
@@ -125,6 +132,7 @@ async function fixture(browser, startMv, endMv, chipConnected = true, storage = 
       return command;
     },
     reply: (state, values = {}) => socket.send(JSON.stringify({ type: 't06', state, savedPath, ...storage, powerControlSupported: true,
+      perChannelProbeRatiosSupported: true, standalonePruningSupported: true,
       ...(state === 'ready' && [11, 12].includes(lastStartProtocol) ? { samplingPolicySupported: true, samplingPolicy } : {}), thresholdEncoding, ...values })),
     replyScope: (state, values = {}) => socket.send(JSON.stringify({ type: 'scope-control', state, ...values })),
     url: () => new URL(socket.url()),
@@ -166,6 +174,214 @@ async function appliesIndependentPowerConditions(browser) {
     test.reply('complete', { completed: 1, total: 1 });
     await page.waitForFunction(() => !document.querySelector('#t06StartBtn').disabled);
     assert.equal(await page.locator('#powerPgaLevel').inputValue(), '3');
+    assert.deepEqual(test.errors, []);
+  } finally { await test.close(); }
+}
+
+async function selectedChipChannelZeroUsesOnlyItsOwnRegister(browser) {
+  const test = await fixture(browser, 8, 8);
+  try {
+    const { page } = test;
+    await page.locator('#t06ChipChannel').selectOption('0');
+    await page.locator('#t06GainCode').selectOption('5');
+    await page.locator('#t06ScopeCh2ProbeRatio').selectOption('1');
+    await page.locator('#t06ScopeCh4ProbeRatio').selectOption('1');
+    assert.match(await page.locator('#t06ConditionsSummary').textContent(), /CH0/);
+    assert.match(await page.locator('#t06ScopeChannels').textContent(), /AIN0P.*AIN0N.*AIN0UP.*AIN0DP/s);
+    assert.equal(await page.evaluate(() => t06BaselineAPI.readChipSettings().then((chip) => chip.ch1Ctrl)), 0x010d);
+    await test.start.click();
+    const start = await test.next('start');
+    assert.equal(start.chipChannel, 0);
+    assert.equal(start.chip.chipChannel, 0);
+    assert.equal(start.settings.gainCode, 5);
+    assert.deepEqual(start.scope.channels.map((c) => c.probeRatio), [10, 1, 10, 1]);
+    assert.ok(start.pruningPolicy == null);
+    for (const id of ['t06ChipChannel', 't06PruningEnabled', 't06ScopeCh2ProbeRatio', 't06ProbeChannel']) {
+      assert.equal(await page.locator('#' + id).isDisabled(), true);
+    }
+    test.reply('ready', { chipChannel: 0, total: 1, cycles: 2, settings: start.settings,
+      scopeChannels: { 1: 'AIN0P', 2: 'AIN0N', 3: 'AIN0UP', 4: 'AIN0DP' } });
+    const configured = await test.next('configure-chip');
+    assert.equal(configured.chipChannel, 0);
+    assert.equal(configured.ch1Ctrl, 0x0115);
+    test.reply('configured', { chipChannel: 0, total: 1, settings: start.settings });
+    const capture = await test.next('capture');
+    assert.equal(capture.chipChannel, 0);
+    assert.equal(capture.ch1Ctrl, 0x0115);
+    test.reply('saved', { chipChannel: 0, code: 1, completed: 1, total: 1 });
+    await test.next('finish');
+    test.reply('complete', { chipChannel: 0, completed: 1, total: 1 });
+    await page.waitForFunction(() => !document.querySelector('#t06StartBtn').disabled);
+    assert.deepEqual(await test.writes(), [
+      { target: 1, op: 3, addr: 0x0e, mask: 0x003c, value: 0x0014 },
+      { target: 1, op: 3, addr: 0x0e, mask: 0xff00, value: 0x0100 },
+    ]);
+    assert.equal(await page.evaluate(() => t06MockRegisters.get(0x16)), 0x010d);
+    assert.equal(await page.locator('#t06ChipChannel').inputValue(), '0');
+    assert.deepEqual(test.errors, []);
+  } finally { await test.close(); }
+}
+
+async function selectedChannelRejectsLegacyBridgeBeforeAnyWrite(browser) {
+  const test = await fixture(browser, 8, 8);
+  try {
+    await test.page.locator('#t06ChipChannel').selectOption('0');
+    await test.page.locator('#t06GainCode').selectOption('5');
+    await test.start.click();
+    const start = await test.next('start');
+    assert.equal(start.chipChannel, 0);
+    test.reply('ready', { total: 1, cycles: 2, settings: start.settings });
+    await test.next('abort');
+    test.reply('aborted', { completed: 0, total: 1 });
+    await test.page.waitForFunction(() => !document.querySelector('#t06StartBtn').disabled);
+    assert.match(await test.status.textContent(), /channel|CH0|bridge/i);
+    assert.deepEqual(await test.writes(), []);
+    assert.deepEqual(test.errors, []);
+  } finally { await test.close(); }
+}
+
+async function rejectsLegacyBridgeWithoutRequestedFeatureAcknowledgment(browser) {
+  for (const feature of ['probe', 'pruning']) {
+    const test = await fixture(browser, 8, 8);
+    try {
+      const { page } = test;
+      await page.locator('#t06GainCode').selectOption('5');
+      if (feature === 'probe') {
+        await page.locator('#t06ScopeCh3ProbeRatio').selectOption('1');
+      } else {
+        await page.locator('details').filter({ has: page.locator('#t06PruningEnabled') }).locator('summary').click();
+        await page.locator('#t06PruningEnabled').check();
+      }
+      await test.start.click();
+      const start = await test.next('start');
+      if (feature === 'probe') assert.equal(start.scope.channels[2].probeRatio, 1);
+      else assert.ok(start.pruningPolicy);
+      test.reply('ready', { total: 1, cycles: 2, settings: start.settings,
+        ...(feature === 'probe' ? { perChannelProbeRatiosSupported: undefined }
+          : { standalonePruningSupported: false }) });
+      await test.next('abort');
+      test.reply('aborted', { completed: 0, total: 1 });
+      await page.waitForFunction(() => !document.querySelector('#t06StartBtn').disabled);
+      assert.match(await test.status.textContent(), feature === 'probe'
+        ? /per-channel probe ratios/i : /standalone pruning support/i);
+      assert.deepEqual(await test.writes(), []);
+      assert.equal(await page.evaluate(() => t06MockRegisters.get(0x16)), 0x010d);
+      assert.deepEqual(test.errors, []);
+    } finally { await test.close(); }
+  }
+}
+
+async function setsIndependentScopeProbeChannelsWithoutChip(browser) {
+  const test = await fixture(browser, 8, 8, false);
+  try {
+    const { page } = test;
+    const before = await page.locator('#t06ScopeCh1ProbeRatio').inputValue();
+    await page.locator('#t06ProbeChannel').selectOption('3');
+    await page.locator('#t06Ch1ProbeOneBtn').click();
+    assert.deepEqual(await test.next('channel-probe'), {
+      type: 'channel-probe', channel: 3, ip: '192.168.110.10', port: 5025, probeRatio: 1,
+    });
+    test.replyScope('ok', { settings: { channel: 3, probeRatio: 1 }, mismatches: [] });
+    await page.waitForFunction(() => !document.querySelector('#t06Ch1ProbeOneBtn').disabled);
+    assert.match(await page.locator('#t06Ch1ProbeStatus').textContent(), /CH3.*×1/);
+    assert.equal(await page.locator('#t06ScopeCh3ProbeRatio').inputValue(), '1');
+    assert.equal(await page.locator('#t06ScopeCh1ProbeRatio').inputValue(), before);
+    await page.locator('#t06ProbeChannel').selectOption('4');
+    await page.locator('#t06Ch1ProbeTenBtn').click();
+    assert.equal((await test.next('channel-probe')).channel, 4);
+    test.replyScope('ok', { settings: { channel: 1, probeRatio: 10 }, mismatches: [] });
+    await page.waitForFunction(() => !document.querySelector('#t06Ch1ProbeOneBtn').disabled);
+    assert.match(await page.locator('#t06Ch1ProbeStatus').getAttribute('class'), /fail|warn/);
+    assert.deepEqual(await test.writes(), []);
+    assert.deepEqual(test.errors, []);
+  } finally { await test.close(); }
+}
+
+async function standalonePruningUsesExplicitSettingsAndSeparateSkipCount(browser) {
+  const test = await fixture(browser, 8, 2040);
+  try {
+    const { page } = test;
+    assert.equal(await page.locator('#t06PruningEnabled').isChecked(), false);
+    await page.locator('details').filter({ has: page.locator('#t06PruningEnabled') }).locator('summary').click();
+    await page.locator('#t06PruningEnabled').check();
+    await page.locator('#t06PruningVoltageFormula').selectOption('biased-differential');
+    await page.locator('#t06PruningThresholdFormula').selectOption('input-times-gain');
+    assert.match(await page.locator('#t06PruningSummary').textContent(), /4\.78|five|5/);
+    await test.start.click();
+    const start = await test.next('start');
+    assert.deepEqual(start.pruningPolicy, { version: 1, voltageFormula: 'biased-differential',
+      thresholdFormula: 'input-times-gain', peakLimitVolts: 4.78, commonModeVolts: 2.7, emptyCaptureLimit: 5 });
+    assert.equal(await page.locator('#t06PruningEnabled').isDisabled(), true);
+    test.reply('ready', { total: 255, cycles: 2, settings: start.settings });
+    await test.next('configure-chip');
+    test.reply('configured', { total: 255, settings: start.settings });
+    for (let code = 1; code <= 5; code += 1) {
+      assert.equal((await test.next('capture')).code, code);
+      test.reply('saved', { code, completed: code, total: 255,
+        nextCode: code === 5 ? 256 : code + 1, skippedCodeCount: code === 5 ? 250 : 0 });
+    }
+    await test.next('finish');
+    test.reply('complete', { completed: 5, total: 255, skippedCodeCount: 250 });
+    await page.waitForFunction(() => !document.querySelector('#t06StartBtn').disabled);
+    assert.match(await test.status.textContent(), /5\/255.*250 pruned/);
+    assert.deepEqual((await test.writes()).filter((w) => w.mask === 0xff00).map((w) => w.value >>> 8), [1, 2, 3, 4, 5]);
+    assert.deepEqual(test.errors, []);
+  } finally { await test.close(); }
+}
+
+async function selectedChipChannelResumeKeepsSavedIdentity(browser) {
+  const test = await fixture(browser, 8, 16);
+  try {
+    const { page } = test;
+    await page.locator('#t06ChipChannel').selectOption('0');
+    await test.resume.click();
+    const discovery = await test.next('resume-info');
+    assert.equal(discovery.chipChannel, 0);
+    const runName = '20261201_120000_123456_T06_CH0_baseline';
+    const settings = { gainCode: 3, vrhMode: 0, frequencyHz: 1000, amplitudeVpp: 1, powerLevels: defaultPower };
+    test.reply('resume-info', { chipChannel: 0, runName, savedPath: 'E:\\runs\\CH0-resume',
+      firstCode: 1, lastCode: 2, nextCode: 2, completed: 1, total: 2, settings,
+      samplingPolicy, scope: defaultScopeSettings, generator: { ip: '192.168.110.11', port: 5555, channel: 1, load: 'INF' } });
+    const start = await test.next('start');
+    assert.equal(start.chipChannel, 0);
+    assert.equal(start.resumeRun, runName);
+    assert.equal(start.chip.chipChannel, 0);
+    test.reply('ready', { chipChannel: 0, nextCode: 2, completed: 1, total: 2, cycles: 2, settings,
+      samplingPolicy, samplingPolicySupported: true });
+    const configured = await test.next('configure-chip');
+    assert.equal(configured.chipChannel, 0);
+    test.reply('configured', { chipChannel: 0, total: 2, settings });
+    const capture = await test.next('capture');
+    assert.deepEqual([capture.code, capture.chipChannel], [2, 0]);
+    test.reply('saved', { chipChannel: 0, code: 2, completed: 2, total: 2 });
+    await test.next('finish');
+    test.reply('complete', { chipChannel: 0, completed: 2, total: 2 });
+    await page.waitForFunction(() => !document.querySelector('#t06ResumeBtn').disabled);
+    assert.deepEqual(await test.writes(), [{ target: 1, op: 3, addr: 0x0e, mask: 0xff00, value: 0x0200 }]);
+    assert.deepEqual(test.errors, []);
+  } finally { await test.close(); }
+}
+
+async function staticStandalonePruningReturnsWithoutConfigureOrThresholdWrite(browser) {
+  const test = await fixture(browser, 8, 2040);
+  try {
+    const { page } = test;
+    await page.locator('#t06ChipChannel').selectOption('0');
+    await page.locator('#t06GainCode').selectOption('7');
+    await page.locator('#t06AmplitudeVpp').fill('4');
+    await page.locator('details').filter({ has: page.locator('#t06PruningEnabled') }).locator('summary').click();
+    await page.locator('#t06PruningEnabled').check();
+    await test.start.click();
+    const start = await test.next('start');
+    assert.equal(start.chipChannel, 0);
+    assert.ok(start.pruningPolicy);
+    test.reply('skipped', { chipChannel: 0, completed: 0, total: 255, skippedCodeCount: 255,
+      skipDecision: { reason: 'peak-voltage-exceeds-limit' } });
+    await page.waitForFunction(() => !document.querySelector('#t06StartBtn').disabled);
+    assert.match(await test.status.textContent(), /condition skipped.*no waveform measured.*peak-voltage-exceeds-limit/i);
+    assert.deepEqual(await test.writes(), []);
+    assert.equal(await page.evaluate(() => t06MockRegisters.get(0x0e)), 0x010d);
+    assert.equal(await page.locator('#t06ChipChannel').isEnabled(), true);
     assert.deepEqual(test.errors, []);
   } finally { await test.close(); }
 }
@@ -563,7 +779,7 @@ async function resumesWithSavedSettings(browser, encoding = legacyThresholdEncod
     await page.locator('#t06AmplitudeVpp').fill('');
     assert.equal(await test.resume.isEnabled(), true);
     await test.resume.click();
-    assert.deepEqual(await test.next('resume-info'), { type: 'resume-info', protocol: 8 });
+    assert.deepEqual(await test.next('resume-info'), { type: 'resume-info', protocol: 8, chipChannel: 1 });
     assert.equal(await test.resume.isDisabled(), true);
     assert.equal(await test.start.isDisabled(), true);
     assert.deepEqual(await test.writes(), []);
@@ -588,7 +804,7 @@ async function resumesWithSavedSettings(browser, encoding = legacyThresholdEncod
     assert.match(await page.locator('#t06SamplingPlan').textContent(), savedSamplingPolicy
       ? /100,000 real points\/channel.*125 MSa\/s/ : /historical acquisition policy/);
     assert.deepEqual(start, {
-      type: 'start', protocol: 8, resumeRun: grouped ? runName : '20261124_120000_T06_CH1_baseline', chip: { ch1Ctrl: 0x0415, glbCtrl0: 0x140c, glbCtrl1: 0x0040, pwCtrl: 0xb6db },
+      type: 'start', protocol: 8, chipChannel: 1, resumeRun: grouped ? runName : '20261124_120000_T06_CH1_baseline', chip: { ch1Ctrl: 0x0415, glbCtrl0: 0x140c, glbCtrl1: 0x0040, pwCtrl: 0xb6db },
       build: start.build,
     });
     test.reply('ready', { completed: 2, total: 4, nextCode: 5, cycles: 2, settings: savedSettings, thresholdEncoding: encoding,
@@ -678,7 +894,7 @@ async function finalizesCompleteCheckpointWithoutChip(browser) {
       settings: { gainCode: 3, vrhMode: 0, frequencyHz: 1000, amplitudeVpp: 3 },
     });
     const start = await test.next('start');
-    assert.deepEqual(start, { type: 'start', protocol: 8, resumeRun: '20261124_120000_T06_CH1_baseline', build: start.build });
+    assert.deepEqual(start, { type: 'start', protocol: 8, chipChannel: 1, resumeRun: '20261124_120000_T06_CH1_baseline', build: start.build });
     test.reply('ready', { completed: 3, total: 3, nextCode: 3, cycles: 2, thresholdEncoding: undefined });
     await test.next('finish');
     assert.match(await test.page.locator('#t06ConditionsSummary').textContent(), /Saved resume conditions.*PGA 0x3 · 1×.*1,000 Hz.*3 Vpp/);
@@ -792,6 +1008,11 @@ async function batchJobPreservesPowerRegardlessOfSingleRunSelectors(browser) {
   try {
     const { page } = test;
     await page.locator('#t06PowerPga').selectOption('7');
+    await page.locator('#t06ChipChannel').selectOption('0');
+    await page.locator('details').filter({ has: page.locator('#t06PruningEnabled') }).locator('summary').click();
+    await page.locator('#t06PruningEnabled').check();
+    await page.locator('#t06PruningVoltageFormula').selectOption('user-common-mode-times-gain');
+    await page.locator('#t06PruningThresholdFormula').selectOption('input-divided-by-gain');
     await page.evaluate(({ scope, generator }) => {
       const fixedChip = { ch1Ctrl: t06MockRegisters.get(0x16), glbCtrl0: t06MockRegisters.get(0),
         glbCtrl1: t06MockRegisters.get(2), pwCtrl: t06MockRegisters.get(0x38) };
@@ -808,6 +1029,8 @@ async function batchJobPreservesPowerRegardlessOfSingleRunSelectors(browser) {
     }, { scope: defaultScopeSettings, generator: { ip: '192.168.110.11', port: 5555, channel: 1, load: 'INF' } });
     const start = await test.next('start');
     assert.equal(start.protocol, 12);
+    assert.equal(start.chipChannel, 1);
+    assert.ok(start.pruningPolicy == null);
     assert.deepEqual(start.batchContext, { batchId: '20261126_160000_123456_T06_batch', jobId: 'job_001' });
     assert.deepEqual(start.settings.powerLevels, defaultPower);
     assert.deepEqual([start.startCode, start.endCode], [1, 255]);
@@ -815,6 +1038,7 @@ async function batchJobPreservesPowerRegardlessOfSingleRunSelectors(browser) {
     const configured = await test.next('configure-chip');
     assert.equal(configured.pwCtrl, 0xb6db);
     assert.equal((await test.writes()).some((write) => write.addr === 0x38), false);
+    assert.equal((await test.writes()).some((write) => write.addr === 0x0e), false);
     test.reply('configured', { total: 255, settings: start.settings });
     const capture = await test.next('capture');
     assert.equal(capture.code, 1);
@@ -842,6 +1066,8 @@ async function batchJobPreservesPowerRegardlessOfSingleRunSelectors(browser) {
     assert.equal((await test.writes()).some((write) => write.addr === 0x38), false);
     await page.evaluate(() => t06BaselineAPI.setBatchOwner(false));
     assert.equal(await test.start.isEnabled(), true);
+    assert.equal(await page.locator('#t06ChipChannel').inputValue(), '0');
+    assert.equal(await page.locator('#t06PruningEnabled').isChecked(), true);
     assert.deepEqual(test.errors, []);
   } finally { await test.close(); }
 }
@@ -849,6 +1075,7 @@ async function batchJobPreservesPowerRegardlessOfSingleRunSelectors(browser) {
 async function batchZeroDiagnosticResumesWithTheOriginalRawCode(browser) {
   const test = await fixture(browser, 8, 8);
   try {
+    await test.page.locator('#t06ChipChannel').selectOption('0');
     await test.page.evaluate(() => {
       t06BaselineAPI.setBatchOwner(true);
       window.batchResult = t06BaselineAPI.runBatchJob({ batchId: '20261126_160000_123456_T06_batch',
@@ -858,6 +1085,7 @@ async function batchZeroDiagnosticResumesWithTheOriginalRawCode(browser) {
     });
     const discovery = await test.next('resume-info');
     assert.equal(discovery.batchContext.jobId, 'job_001');
+    assert.equal(discovery.chipChannel, 1);
     const settings = { gainCode: 3, vrhMode: 0, frequencyHz: 1000, amplitudeVpp: 1, powerLevels: defaultPower };
     test.reply('resume-info', { firstCode: 0, lastCode: 255, nextCode: 0, completed: 0, total: 256,
       settings, samplingPolicy, scope: defaultScopeSettings });
@@ -878,6 +1106,7 @@ async function batchZeroDiagnosticResumesWithTheOriginalRawCode(browser) {
     const result = await test.page.evaluate(() => window.batchResult);
     assert.equal(result.status, 'aborted');
     await test.page.evaluate(() => t06BaselineAPI.setBatchOwner(false));
+    assert.equal(await test.page.locator('#t06ChipChannel').inputValue(), '0');
     assert.deepEqual(test.errors, []);
   } finally { await test.close(); }
 }
@@ -951,6 +1180,13 @@ async function campaignPowerPhaseWritesOnlyPlannedPowerBitsAfterBridgeAuthorizat
   const browser = await chromium.launch({ channel: 'msedge', headless: true });
   try {
     await updatesRunConditionsImmediately(browser);
+    await selectedChipChannelZeroUsesOnlyItsOwnRegister(browser);
+    await selectedChannelRejectsLegacyBridgeBeforeAnyWrite(browser);
+    await rejectsLegacyBridgeWithoutRequestedFeatureAcknowledgment(browser);
+    await selectedChipChannelResumeKeepsSavedIdentity(browser);
+    await setsIndependentScopeProbeChannelsWithoutChip(browser);
+    await standalonePruningUsesExplicitSettingsAndSeparateSkipCount(browser);
+    await staticStandalonePruningReturnsWithoutConfigureOrThresholdWrite(browser);
     await usesNewThresholdRegisterEncoding(browser);
     await rejectsUnconfirmedThresholdEncoding(browser);
     await rejectsUnsupportedTargetPointCapture(browser);
@@ -977,7 +1213,7 @@ async function campaignPowerPhaseWritesOnlyPlannedPowerBitsAfterBridgeAuthorizat
     await batchZeroDiagnosticResumesWithTheOriginalRawCode(browser);
     await batchTailPruningStopsFurtherWritesAndCompletesWithSeparateSkipCount(browser);
     await campaignPowerPhaseWritesOnlyPlannedPowerBitsAfterBridgeAuthorization(browser);
-    process.stdout.write('T06 browser run conditions, slope conversion, resume, sweep results, stop, bridge errors and CH1 probe buttons: OK\n');
+    process.stdout.write('T06 browser selected ASC channels, independent probes, explicit pruning, legacy resume, batch isolation, sweep results and bridge errors: OK\n');
   } finally {
     await browser.close();
   }

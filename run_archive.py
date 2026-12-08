@@ -866,7 +866,7 @@ def _campaign_source(path):
     _maintenance_guard(path)
     path = Path(path).resolve()
     try:
-        import run_storage
+        from asc_test.storage import run_storage
         resolver = getattr(run_storage, "campaign_path", None)
         if resolver:
             resolved = resolver(path)

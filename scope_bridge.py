@@ -5,15 +5,17 @@ from __future__ import annotations
 
 import argparse
 import base64
-from pulse_analysis import analyze_capture, recorded_threshold_mv
-from latency_analysis import analyze_latency
-from t06_baseline import T06_RETRY_CHUNK_POINTS, WaveformReadError, ScopeControlError, serve_t06
-from t06_batch import serve_t06_batch
-from t06_supply_campaign import prepare_campaign_job
-from t06_cooldown import cooldown_command
-from threshold_encoding import threshold_encoding, threshold_millivolts
-from save_policy import capture_save_policy
-from run_storage import (configure_storage, create_manual_path, is_managed, iter_runs,
+from asc_test.analysis.pulse_analysis import analyze_capture, recorded_threshold_mv
+from asc_test.analysis.latency_analysis import analyze_latency
+from asc_test.automation.t06_baseline import T06_RETRY_CHUNK_POINTS, WaveformReadError, ScopeControlError, serve_t06
+from asc_test.automation.t06_batch import serve_t06_batch
+from asc_test.automation.quiet_noise import serve_quiet_noise
+from asc_test.automation.generator_sweep import serve_generator_sweep
+from asc_test.automation.t06_supply_campaign import prepare_campaign_job
+from asc_test.automation.t06_cooldown import cooldown_command
+from asc_test.automation.threshold_encoding import threshold_encoding, threshold_millivolts
+from asc_test.storage.save_policy import capture_save_policy
+from asc_test.storage.run_storage import (configure_storage, create_manual_path, is_managed, iter_runs,
                          resolve_id, request_archive, preflight_storage)
 import hashlib
 import heapq
@@ -38,7 +40,7 @@ from urllib.parse import ParseResult, parse_qs, urlsplit
 
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-BRIDGE_BUILD = "20261201-e-raw-d-archive"
+BRIDGE_BUILD = "20261203-vdiff-explicit-timebase"
 DEFAULT_SCOPE_IP = "192.168.110.10"
 DEFAULT_SCOPE_PORT = 5025
 DEFAULT_GENERATOR_PORT = 5555
@@ -839,10 +841,15 @@ class RigolScope:
     def configure(self, command: dict, *, include_enabled_channels=False, t06=False, verify_only=False) -> dict:
         """Read or explicitly change display settings, independently of video."""
         action = command.get("type")
-        verify_on_reconnect = t06 or action in ("ch1-probe", "channel-probe")
+        include_probe_ratios = command.get("includeProbeRatios", False)
+        if type(include_probe_ratios) is not bool:
+            raise ValueError("includeProbeRatios must be true or false")
+        apply_probe = action == "apply" and "probeRatio" in command
+        verify_on_reconnect = t06 or action in ("ch1-probe", "channel-probe") or apply_probe
         writes = []
         expected = {}
         t06_channels = ()
+        requested_enabled = None
         trigger = None
         vernier = command.get("vernierTimebase", False)
         if vernier and (vernier is not True or not t06 or action not in ("timebase", "t06-setup")):
@@ -859,6 +866,12 @@ class RigolScope:
                 f":CHANnel{channel}:OFFSet {offset:.12g}",
             ]
             expected = {"scaleVolts": scale, "offsetVolts": offset}
+            if apply_probe:
+                ratio = command["probeRatio"]
+                if type(ratio) is not int or ratio not in (1, 10):
+                    raise ValueError("Scope probe ratio must be 1 or 10")
+                writes.insert(0, f":CHANnel{channel}:PROBe {ratio}")
+                expected["probeRatio"] = ratio
         elif action == "timebase":
             scale = self.setting_number(command.get("timebaseSeconds"), "Timebase", positive=True)
             writes = [f":TIMebase:MAIN:SCALe {scale:.12g}"]
@@ -871,12 +884,26 @@ class RigolScope:
             writes = [f":CHANnel{probe_channel}:PROBe {ratio}"]
         elif t06 and action == "t06-setup":
             include_enabled_channels = True
-            t06_channels = command["channels"]
-            for entry in t06_channels:
+            if "enabledChannels" in command:
+                requested_enabled = command["enabledChannels"]
+                if (not isinstance(requested_enabled, list) or not requested_enabled
+                        or any(type(number) is not int or number not in range(1, 5) for number in requested_enabled)
+                        or requested_enabled != sorted(set(requested_enabled))
+                        or requested_enabled != [entry["channel"] for entry in command["channels"]]):
+                    raise ValueError("Enabled scope channels must be unique, ordered and match channel settings")
+                writes.extend(f":CHANnel{number}:DISPlay OFF" for number in range(1, 5)
+                              if number not in requested_enabled)
+            t06_channels = []
+            for entry in command["channels"]:
                 number = self.channel_number(entry["channel"])
                 scale = self.setting_number(entry["scaleVolts"], f"CH{number} scale", positive=True)
                 offset = self.setting_number(entry["offsetVolts"], f"CH{number} offset")
-                writes.extend((f":CHANnel{number}:DISPlay ON", f":CHANnel{number}:PROBe 10",
+                ratio = entry.get("probeRatio", 10)
+                if type(ratio) is not int or ratio not in (1, 10):
+                    raise ValueError(f"Scope CH{number} probe ratio must be ×1 or ×10")
+                t06_channels.append({**entry, "channel": number, "scaleVolts": scale,
+                                     "offsetVolts": offset, "probeRatio": ratio})
+                writes.extend((f":CHANnel{number}:DISPlay ON", f":CHANnel{number}:PROBe {ratio}",
                                f":CHANnel{number}:SCALe {scale:.12g}",
                                f":CHANnel{number}:OFFSet {offset:.12g}"))
             scale = self.setting_number(command["timebaseSeconds"], "Timebase", positive=True)
@@ -938,7 +965,15 @@ class RigolScope:
                     time.sleep(0.15)
                     for attempt in range(SCOPE_CONFIG_VERIFY_ATTEMPTS):
                         try:
-                            return self.configure(command, t06=t06, verify_only=True)
+                            result = self.configure(command, t06=t06, verify_only=True)
+                            # Probe front ends may settle after reconnect. Poll
+                            # actual readback finitely; never substitute the
+                            # requested ratio or replay all display writes.
+                            probe_pending = (bool(t06_channels) and any(
+                                "probe ratio requested" in message for message in result["mismatches"]))
+                            if not probe_pending or attempt + 1 == SCOPE_CONFIG_VERIFY_ATTEMPTS:
+                                return result
+                            time.sleep(0.15)
                         except (OSError, EOFError):
                             if attempt + 1 == SCOPE_CONFIG_VERIFY_ATTEMPTS:
                                 raise
@@ -966,7 +1001,8 @@ class RigolScope:
                             settings["enabledChannels"].append(number)
                         elif shown not in ("OFF", "0"):
                             raise ValueError(f"Invalid CH{number} display state: {shown}")
-                channels = ([channel] if channel is not None else range(1, 5)) if action != "timebase" else []
+                channels = ([entry["channel"] for entry in t06_channels] if t06_channels else
+                            ([channel] if channel is not None else range(1, 5))) if action != "timebase" else []
                 for number in channels:
                     settings["channels"].append({
                         "channel": number,
@@ -977,7 +1013,7 @@ class RigolScope:
                             float(query(f":CHANnel{number}:OFFSet?")), "Offset readback",
                         ),
                     })
-                    if t06_channels:
+                    if t06_channels or include_probe_ratios or apply_probe:
                         settings["channels"][-1]["probeRatio"] = self.setting_number(
                             float(query(f":CHANnel{number}:PROBe?")), f"CH{number} probe ratio", positive=True)
                 actual = settings["channels"][0] if action == "apply" else settings
@@ -988,9 +1024,12 @@ class RigolScope:
                 ]
                 if vernier and not settings["timebaseVernier"]:
                     mismatches.append("Timebase vernier was not enabled")
+                if requested_enabled is not None and settings["enabledChannels"] != requested_enabled:
+                    mismatches.append(f"Enabled channels: requested {requested_enabled}, read {settings['enabledChannels']}")
                 for wanted, actual_channel in zip(t06_channels, settings["channels"]):
-                    if actual_channel["probeRatio"] != 10:
-                        mismatches.append(f"CH{wanted['channel']} probe ratio requested ×10, read ×{actual_channel['probeRatio']:g}")
+                    if actual_channel["probeRatio"] != wanted["probeRatio"]:
+                        mismatches.append(f"CH{wanted['channel']} probe ratio requested ×{wanted['probeRatio']}, "
+                                          f"read ×{actual_channel['probeRatio']:g} (oscilloscope input channel)")
                     for field in ("scaleVolts", "offsetVolts"):
                         actual_value = actual_channel[field]
                         if not math.isclose(actual_value, wanted[field], rel_tol=1e-5, abs_tol=0.001):
@@ -2081,6 +2120,15 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
                 "scopeBusy": self.bridge.scope_control_lock.locked(),
                 "generatorBusy": self.bridge.generator_control_lock.locked(),
                 "supplyBusy": self.bridge.supply_control_lock.locked(),
+                "quietNoiseSupported": True,
+                "quietNoiseVoutSupported": True,
+                "quietNoiseSmallSignalSupported": True,
+                "quietNoiseWorkingSupported": True,
+                "quietNoisePgaSweepSupported": True,
+                "quietNoisePeriodicInputSupported": True,
+                "quietNoiseAutoMonitorSupported": True,
+                "quietNoiseExplicitTimebaseSupported": True,
+                "generatorSweepSupported": True,
             }).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -2089,7 +2137,7 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
 
-        websocket_paths = ("/scope", "/video", "/scope-control", "/generator", "/supply", "/instruments", "/t06", "/t06-batch")
+        websocket_paths = ("/scope", "/video", "/scope-control", "/generator", "/supply", "/instruments", "/t06", "/t06-batch", "/quiet-noise", "/generator-sweep")
         if path not in websocket_paths or self.headers.get("Upgrade", "").lower() != "websocket":
             payload = (
                 b"RIGOL scope bridge is running. Use ws://127.0.0.1:8765/video "
@@ -2126,6 +2174,14 @@ class ScopeBridgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         client = WebSocketClient(self.connection, self.rfile, self.wfile)
+        if path == "/generator-sweep":
+            self.close_connection = True
+            serve_generator_sweep(client, self.bridge, RigolScope, RigolGenerator, BRIDGE_BUILD)
+            return
+        if path == "/quiet-noise":
+            self.close_connection = True
+            serve_quiet_noise(client, self.bridge, RigolScope, BRIDGE_BUILD)
+            return
         if path == "/t06-batch":
             self.close_connection = True
             serve_t06_batch(client, self.bridge, prepare_job=lambda store, command:

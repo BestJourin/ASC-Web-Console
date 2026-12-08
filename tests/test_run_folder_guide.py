@@ -4,8 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import run_folder_guide
-from t06_baseline import PGA_GAINS
+from asc_test.storage import run_folder_guide
+from asc_test.automation.t06_baseline import PGA_GAINS
 
 
 class FolderGuideTests(unittest.TestCase):

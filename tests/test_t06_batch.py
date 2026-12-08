@@ -4,11 +4,11 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from t06_batch import (BatchStore, check_fixed_chip, check_job_chip, plan_jobs, register_batch_child,
+from asc_test.automation.t06_batch import (BatchStore, check_fixed_chip, check_job_chip, plan_jobs, register_batch_child,
                        serve_t06_batch, validate_batch_child, PGA_COMPARISON_PROFILE)
-from threshold_encoding import THRESHOLD_ENCODING
-from t06_pruning import DEFAULT_PRUNING_POLICY, job_pruning, pruning_state, tail_pruning
-from t06_campaign import campaign_config
+from asc_test.automation.threshold_encoding import THRESHOLD_ENCODING
+from asc_test.automation.t06_pruning import DEFAULT_PRUNING_POLICY, job_pruning, pruning_state, tail_pruning
+from asc_test.automation.t06_campaign import campaign_config
 
 
 CHIP = {"ch1Ctrl": 0x010d, "glbCtrl0": 0x040c, "glbCtrl1": 0, "pwCtrl": 0xb6db}

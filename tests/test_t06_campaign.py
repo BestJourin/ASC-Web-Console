@@ -1,9 +1,9 @@
 import copy
 import unittest
 
-from t06_campaign import (POWER_SHIFTS, append_campaign_jobs, campaign_config,
+from asc_test.automation.t06_campaign import (POWER_SHIFTS, append_campaign_jobs, campaign_config,
                           target_power_register)
-from t06_pruning import DEFAULT_PRUNING_POLICY
+from asc_test.automation.t06_pruning import DEFAULT_PRUNING_POLICY
 
 
 CHIP = {"ch1Ctrl": 0x010d, "glbCtrl0": 12, "glbCtrl1": 0, "pwCtrl": 0xa2d1}

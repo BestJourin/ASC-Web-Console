@@ -1,6 +1,6 @@
 import unittest
 
-from threshold_encoding import (LEGACY_THRESHOLD_ENCODING, THRESHOLD_ENCODING,
+from asc_test.automation.threshold_encoding import (LEGACY_THRESHOLD_ENCODING, THRESHOLD_ENCODING,
                                 threshold_encoding, threshold_millivolts)
 
 

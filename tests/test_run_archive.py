@@ -501,7 +501,7 @@ class RunArchiveTests(unittest.TestCase):
         self.verify()
 
     def test_direct_group_child_request_archives_managed_campaign_not_group(self):
-        import run_storage
+        from asc_test.storage import run_storage
         root, archives = self.base / "managed-direct", self.base / "managed-archives"
         run_storage.configure_storage(root, archives)
         batch = root / "20261130_120000_000001_大测试"
@@ -531,7 +531,7 @@ class RunArchiveTests(unittest.TestCase):
         self.assertFalse((archives / code.name).exists())
 
     def test_new_created_group_slot_resolves_whole_test_and_fits_windows_path_budget(self):
-        import run_storage
+        from asc_test.storage import run_storage
         root, archives = self.base / "future-direct", self.base / "future-archives"
         run_storage.configure_storage(root, archives)
         identity = "20261130_120000_000001_T06_batch"

@@ -1,7 +1,7 @@
 import math
 import unittest
 
-from t06_sampling import (SAMPLING_POLICY, SamplingTargetMismatch, adjusted_timebase,
+from asc_test.automation.t06_sampling import (SAMPLING_POLICY, SamplingTargetMismatch, adjusted_timebase,
                           require_sampling_target, sampling_plan)
 
 

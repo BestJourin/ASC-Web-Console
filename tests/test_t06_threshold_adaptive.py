@@ -1,7 +1,7 @@
 import math
 import unittest
 
-from t06_threshold import (LocalEventMeans, assess_threshold, event_guard_points,
+from asc_test.analysis.t06_threshold import (LocalEventMeans, assess_threshold, event_guard_points,
                            LOCAL_MEAN_SIDE_SECONDS, PULSE_GUARD_SECONDS)
 
 

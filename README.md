@@ -1,5 +1,106 @@
 # Sivy ASC Register Console
 
+**Single zero-differential VDIFF test (2026-12-03).** Select
+**VDIFF fluctuations at zero differential input** after the active test ends.
+Keep the stable quiet P/N connection, enter the measured common mode, and
+capture one P/N/VOUT record at the current PGA. Monitor mode T_SAMP_PD=1 is
+set and verified automatically; PGA does not change. Results show the VDIFF
+mean, mean-removed AC RMS and Vpp, with full RAW/analysis saved. This test
+does not compute periodic scatter, between-record drift or zero-input pulse
+counts. Existing PGA campaigns and their saved data are preserved. Do not
+refresh the running acquisition page or restart its bridge to load changes.
+
+**Explicit VDIFF timebase (2026-12-03).** Read scope settings synchronizes the
+actual timebase into the noise/VDIFF form. Apply writes the timebase and reads
+it back along with vertical settings. The displayed ms/div is authoritative
+for single and 16-gain acquisition; the record window is derived as ten
+divisions. Input frequency and mode changes do not reset the timebase.
+Unsupported or mismatched instrument settings are reported rather than
+silently rounded during acquisition. Use bridge build
+`20261203-vdiff-explicit-timebase`.
+
+**16-gain VDIFF waveform comparison (2026-12-03).** Supply the external input
+yourself, for example 1 Vpp at 1 kHz; the console does not control the generator
+for this test. Open **VDIFF / working-signal tests**, keep CH1=P, CH2=N,
+CH3=VOUT, and synchronize the scope settings. The amplitude and frequency fields
+record operator declarations; actual differential input is measured from P-N.
+Starting a VDIFF capture automatically routes the selected ASC channel to VOUT
+and sets `T_SAMP_PD=1`, then verifies the full readback before acquisition.
+Temperature output and calibration bypass paths are cleared with masked writes.
+Use **Start all 16 PGA gains** to acquire three RAW records per gain by default,
+with a 1-second settling delay and the current capture window. P and N need
+not be equal; the trigger-level field is not a 2.7 V common-mode target.
+The page overlays each gain's three VDIFF records on shared voltage axes;
+full RAW and per-record statistics are saved under each gain folder and
+`summary.csv` compares gains. This is a working-waveform comparison, not an
+automatic noise-quality ranking. The original PGA is restored and verified
+after completion, stop or error when BLE is available; monitoring remains
+enabled at `T_SAMP_PD=1`. Keep the page open.
+Only all 16 complete groups plus verified restoration request one parent
+archive. Refresh and use build `20261203-vdiff-auto-monitor`.
+
+**Noise scope controls (2026-12-03).** The noise panel now offers
+**Read scope settings into this table** after front-panel adjustments, and
+**Apply table settings and read back** for changing V/div, offset, and probe
+ratio from the page. Acquisition uses the table values. The browser remembers
+these settings, including separate CH3 values for VOUT and pulse modes.
+Refresh the page and use bridge build `20261203-noise-scope-controls`.
+
+**Pulse boundary sweeps (2026-12-03).** Open **Pulse boundary sweep** at the
+top of the local page. Sweep generator amplitude at a fixed frequency or sweep
+frequency at a fixed amplitude. Choose equal increments, percentage ratios, or
+an ordered custom list. Each point waits, records full P/N/UP/DOWN RAW, verifies
+generator/chip settings, and evaluates editable pulse-count, direction, width,
+and frequency-normalized event-density criteria. Repeated records confirm
+failures. Results show an observed normal/failed bracket, including unresolved
+points and later recoveries. The selected generator channel must be configured
+as a 50% symmetric triangle in Vpp units. The sweep restores its starting
+amplitude, frequency, and output state on completion, stop, or error, and
+reports any restoration failure. Use build `20261203-generator-sweep`.
+See the [Chinese pulse boundary sweep procedure](docs/GENERATOR_SWEEP_CN.md).
+
+**Noise measurements (2026-12-02).** Select **Noise measurements** at the top
+of the page. Select the wired ASC channel and click **Set VOUT and read back**.
+The default keeps the small periodic input and normal chip sampling. Set scope
+CH3 scale and probe ratio under **Acquisition settings and probe ratios**. The
+same settings section offers continuous VOUT diagnostics. **UP/DOWN
+reconstruction** uses four probes and reports RMSE against the measured input.
+The current page and bridge build is `20261203-noise-scope-controls`.
+
+**Quiet-input noise update (2026-12-01):** the new standalone **Quiet-input
+noise / 静态噪声与背景事件** panel records scope CH1/CH2 as VP/VN and CH3/CH4
+as UP/DOWN for the selected ASC CH0–CH3. It only reads the current chip
+threshold/PGA/VRH/bias configuration; it does not write the chip, generator or
+power supply. Prepare an allowed, stable common-mode connection with zero
+differential input manually, confirm the physical probe ratios, and check the
+confirmation box before starting. Do not short two active generator outputs.
+
+It reports observed VP/VN/differential/common-mode AC RMS and background
+candidate pulse counts, with short/censored pulses and time-resolution checks.
+Input AC RMS includes source/probe/scope contributions and is not intrinsic ASC
+noise, SNR or ENOB. Repeated AUTO/RUN RAW records have transfer dead time: only
+actual saved timestamp spans count as observation; wall time and unobserved
+gaps are separate. These AUTO snapshots are not guaranteed unbiased continuous
+rare-event counting. Zero candidates do not establish zero noise or a
+continuous-duration upper limit. Non-normal acquisition and undersampling
+prevent a reliable event-rate claim. Current coupling/bandwidth and instrument
+noise-floor effects must be controlled and documented by the operator.
+
+Each run groups its numbered RAW blocks, analysis, capture hashes, run manifest
+and summary under one readable static-noise folder. It uses the existing
+E: source / D: lossless archive configuration; only a fully completed round
+requests compression. Stops/failures keep partial sources. The bridge uses
+authenticated `/quiet-noise` protocol 1, respects the scope/generator/supply
+locks, and leaves acquisition stopped. Refresh the page and restart the bridge
+to load build `20261201-quiet-input-noise`; no measurement starts on page load.
+
+**T06 single-condition update (2026-12-01):** select ASC CH0–CH3 independently
+of scope CH1–CH4; new records identify the selected chip channel. Standalone
+pruning is optional and disabled by default. Each scope input has a physical
+probe-ratio selector (×1/×10); requested and actual ratios must match before
+acquisition. Refresh the page and restart the bridge to load build
+`20261201-t06-chip-channel-pruning`. Saved batch campaigns remain on ASC CH1.
+
 **Latest source location (2026-12-01):** new source captures save to
 `E:\runs`; lossless campaign archives remain in
 `D:\ASC-Web-Console\runs`. Existing D/E data directories are unchanged.
@@ -16,7 +117,7 @@ New campaigns place numbered group folders directly inside the campaign: a
 Each group name gives readable date/time and test variables; the intermediate
 `conditions` directory is no longer used for new campaigns. Existing runs keep
 their original paths and remain resumable.
-See [STORAGE_LAYOUT.md](STORAGE_LAYOUT.md) for naming, resume compatibility,
+See [STORAGE_LAYOUT.md](docs/STORAGE_LAYOUT.md) for naming, resume compatibility,
 compression, integrity verification and the current removable-drive maintenance
 state. This storage specification supersedes older default/custom-folder paths
 in the historical sections below. Historical migration is stopped.
@@ -31,6 +132,25 @@ https://bestjourin.github.io/ASC-Web-Console/
 The console connects to `firmware/sivy_asc_test`, whose default BLE name is
 `Sivy_ASC_Test`. It is a laboratory bring-up tool, not a production device
 management portal.
+
+## Repository layout
+
+- The root contains `index.html`, the Windows launchers, the bridge and archive
+  commands, and `storage-config.json` for the test PC's data locations. The bridge
+  imports `asc_test/` from the same project directory.
+- `assets/js/` holds browser scripts and `assets/css/` holds styles.
+- `asc_test/automation/` controls test runs, `asc_test/analysis/` processes
+  measurements, and `asc_test/storage/` handles capture storage.
+- `configs/` holds test plans and `tests/` contains offline regression checks.
+- `tools/` contains manual maintenance utilities. From the repository root,
+  run `python -m tools.archive_roundtrip --help` for archive verification options.
+  `python -m tools.check_storage` performs a local write/read probe.
+  `tools/history/` holds scripts for past storage migrations and archive tasks.
+- `docs/` contains operating guides and `docs/history/` contains dated handoff
+  notes. See the [design notes](docs/DESIGN.md), [archive recovery guide](docs/ARCHIVE_RECOVERY.md),
+  and [2026-12-01 handoff](docs/history/HANDOFF_START_HERE_20261201.md).
+- `runs/`, `raw_data/`, `reports/`, and `outputs/` hold local measurements
+  and analysis artifacts.
 
 ## Language
 
@@ -186,8 +306,8 @@ instrument operation or capture to finish before using this button. It disables
 outputs/acquisition and does not disconnect AC power to the three instruments.
 True AC power control requires an additional controllable outlet or network PDU;
 none is configured or integrated yet, so instrument mains power must currently
-be switched off manually. Update
-and restart `scope_bridge.py`, and refresh the page after upgrading.
+be switched off manually. Update the project directory on the bridge PC,
+restart the bridge from the project root, and refresh the page.
 
 ### Bridge Access Key And Public Deployment
 
@@ -558,9 +678,10 @@ to explicitly turn the selected channel on or off. These buttons use setpoints
 already stored on the instrument; edited form values must be applied separately.
 No extra Python packages are required.
 
-The supply shares the existing bridge URL and access key. Update and restart
-`scope_bridge.py` after upgrading; remote proxies must forward `/supply`. The
-bridge connects over LAN SCPI port 5025 and verifies the SPD3303X identity.
+The supply shares the existing bridge URL and access key. After upgrading,
+update the project directory on the bridge PC and restart the bridge from the
+project root. Remote proxies must forward `/supply`. The bridge connects over
+LAN SCPI port 5025 and verifies the SPD3303X identity.
 Application writes and verifies the current limit before changing voltage. If
 the current limit is not accepted, voltage is left unchanged and the page
 shows the actual settings. Output on/off state is preserved. Use independent mode with that channel's
@@ -690,10 +811,10 @@ the VTH bits and verify the actual register value.
 ### Oscilloscope Scale, Offset, And Timebase
 
 The **Oscilloscope scale and offset / 示波器量程与偏移** controls are below the
-live view. Update `scope_bridge.py` on the bridge PC and restart
-`start-scope-bridge.cmd` after upgrading the page. Remote reverse proxies must
-also forward WebSocket requests for `/scope-control`. An older bridge does not
-support these controls.
+live view. After upgrading the page, update the project directory on the bridge
+PC and use `start-scope-bridge.cmd` from the project root to restart the bridge.
+Remote reverse proxies must also forward WebSocket requests for
+`/scope-control`. An older bridge does not support these controls.
 
 1. Confirm the instrument IP, bridge URL, and access key. Click **Read all
    settings / 读取全部设置** to load actual values for CH1–CH4 and the main timebase.
@@ -725,11 +846,13 @@ Control operations and screenshot capture are serialized; H.264 video remains
 on its separate connection. A write followed by a network failure may still
 have taken effect: read all settings again before retrying.
 
-Regression checks (Python uses only the standard library; browser checks
-require Node.js, Playwright, and an installed Microsoft Edge):
+Run the offline regression checks from the repository root. The complete
+Python suite requires Python 3.14 for its standard-library Zstandard module.
+The bridge supports Python 3.12. Browser checks require Node.js, Playwright,
+and an installed Microsoft Edge.
 
 ```text
-python -m unittest discover -s tests -v
+py -3.14 -m unittest discover -s tests -v
 node tests/scope_settings_browser.cjs
 node tests/instrument_integration.cjs
 ```
@@ -916,6 +1039,36 @@ independent instead of being synchronized to one shared control.
   `P1.12`, and 7-bit device address `0x78`.
 
 ## Local Development
+
+### Small-input working tests
+
+The noise panel now distinguishes a quiet input from the small periodic input
+needed by some differential fixtures to maintain common-mode bias. Small-input
+runs retain the actual P/N waveforms and never label their complete AC RMS as
+random noise. The four-probe working mode captures P/N/UP/DOWN in normal sampling,
+reconstructs using frozen nominal or explicitly preset directional steps, and
+reports total RMSE, signed mean error and repeat-cycle error scatter. One input
+reference anchor initializes each record; no per-cycle re-anchoring or step fitting
+is used. Repeat-cycle scatter uses the declared input frequency and is a system
+repeatability measure, not intrinsic chip noise or ADC SNR. Missing events or
+insufficient periods produce unavailable metrics while retaining RAW. See
+`reports/20261202_working_noise/小输入工作测试_照着做.md` for the short procedure.
+Originals remain under the configured E: source root; a completed round queues one
+lossless D: archive. Existing runs are not renamed or changed.
+
+### VOUT observations
+
+Use scope CH1 for P, CH2 for N and CH3 for VOUT. Select the actual ASC channel
+in the noise panel. **Set VOUT and read back** routes that channel to VOUT and
+clears the temperature and calibration/bypass bits. By default the chip
+continues normal sampling (PD=0). To pause sampling updates for a continuous
+diagnostic capture, select state 1 under **Acquisition settings and probe ratios**
+and click **Set continuous VOUT and read back**. **Start acquisition and save**
+verifies the chip settings and saves full scope RAW. With a quiet input, the
+window can be up to 10 ms. With a periodic input, it can be up to 1 s. Use a
+high-impedance probe and record the bandwidth and vertical range. VOUT AC RMS
+describes the entire measured waveform, including any periodic input, monitor
+residual, and instrument contributions.
 
 ```powershell
 git clone https://github.com/BestJourin/ASC-Web-Console.git

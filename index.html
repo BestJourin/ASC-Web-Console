@@ -8,7 +8,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sivy ASC Register Console</title>
   <link rel="icon" type="image/svg+xml" href="./assets/sivy_logo.svg?v=20260629-logo">
-  <link rel="stylesheet" href="./styles.css?v=20261126-pga-comparison">
+  <link rel="stylesheet" href="./assets/css/styles.css?v=20261203-generator-sweep">
 </head>
 <body>
   <main class="shell">
@@ -67,6 +67,11 @@
         <strong id="runtimeAdapter">本机蓝牙</strong>
       </div>
     </section>
+
+    <nav class="console-shortcuts" aria-label="Tools">
+      <a id="quietNoiseNav" href="#quietNoisePanel" data-noise-en="VDIFF / working-signal tests">VDIFF／工作信号测试</a>
+      <a id="generatorSweepNav" href="#generatorSweepPanel" data-sweep-en="Pulse boundary sweep">脉冲边界扫描</a>
+    </nav>
 
     <section class="panel workflow-panel" aria-labelledby="workflowTitle">
       <div class="workflow-layout">
@@ -364,15 +369,146 @@
       </div>
     </section>
 
+    <section id="quietNoisePanel" class="panel automation-panel" aria-labelledby="quietNoiseTitle" tabindex="-1">
+      <div class="panel-head"><h2 id="quietNoiseTitle" data-noise-en="VDIFF / working-signal tests">VDIFF／工作信号测试</h2></div>
+      <p id="quietNoiseIntro" class="scope-settings-note"></p>
+      <div class="generator-grid">
+        <label><span data-noise-en="What to measure">测量内容</span><select id="quietNoiseMode"><option value="vout" selected data-noise-en="VDIFF working waveforms (3 probes)">VDIFF 工作波形（3 支探头）</option><option value="quiet-vout" data-noise-en="VDIFF fluctuations at zero differential input (3 probes)">零差分下的 VDIFF 波动（3 支探头）</option><option value="working" data-noise-en="UP/DOWN reconstruction (4 probes)">UP/DOWN 重构误差（4 支探头）</option><option value="events" data-noise-en="Input fluctuations and event counts (4 probes)">输入波动与事件计数（4 支探头）</option></select></label>
+        <label><span data-noise-en="ASC chip channel">ASC 被测通道</span><select id="quietNoiseChipChannel"><option value="0">CH0</option><option value="1" selected>CH1</option><option value="2">CH2</option><option value="3">CH3</option></select></label>
+        <label id="quietNoiseInputConditionField"><span data-noise-en="Input mode">输入模式</span><select id="quietNoiseInputCondition"><option value="periodic-input" selected data-noise-en="Normal signal input (e.g. 1 Vpp, 1 kHz)">正常信号输入（例如 1 Vpp、1 kHz）</option><option value="quiet" data-noise-en="Quiet DC input, P approximately equals N">安静直流输入，P 与 N 近似相同</option></select></label>
+        <label id="quietNoiseAmplitudeField"><span data-noise-en="Generator amplitude (Vpp, optional manual record)">发生器幅值（Vpp，手动记录，可留空）</span><input id="quietNoiseInputAmplitude" type="number" min="0.000001" max="20" step="any" value="1"></label>
+        <label id="quietNoiseFrequencyField"><span data-noise-en="Existing input frequency (Hz; does not set the generator)">现有输入频率（Hz，不改信号源）</span><input id="quietNoiseInputFrequency" type="number" min="1" max="1000000" step="any" value="1000"></label>
+        <label><span id="quietNoiseTriggerLabel">示波器 CH1 触发电平（V）</span><input id="quietNoiseCommonMode" type="number" step="any" value="2.7"></label>
+        <label id="quietNoiseQuietCommonModeField" hidden><span data-noise-en="Measured quiet input common mode (V, enter actual value)">零差分输入实测共模（V，填写实际值）</span><input id="quietNoiseQuietCommonMode" type="number" min="-1000" max="1000" step="any" placeholder="P/N 实测共同电压"></label>
+      </div>
+      <p id="quietNoiseQuietNote" class="scope-settings-note" hidden></p>
+      <p id="quietNoiseWiring" class="noise-wiring"></p>
+      <div id="quietNoiseMonitorLink" class="noise-monitor" hidden>
+        <p id="quietNoiseVoutSetup" class="scope-settings-note"></p>
+        <button id="quietNoiseApplyMonitor" type="button" aria-describedby="quietNoiseVoutSetup quietNoiseStartHelp" disabled></button>
+        <p id="quietNoiseApplyStatus" class="scope-settings-note" role="status"></p>
+      </div>
+      <div class="button-row noise-actions">
+        <button id="quietNoiseReadScope" type="button" data-noise-en="Read scope settings into this table">读取示波器设置到本表</button>
+        <button id="quietNoiseApplyScope" type="button" data-noise-en="Apply table settings and read back">应用本表设置并回读</button>
+      </div>
+      <p id="quietNoiseScopeStatus" class="scope-settings-status idle" role="status" aria-live="polite" hidden></p>
+      <details id="quietNoiseScopeSettings" class="scope-settings"><summary data-noise-en="Acquisition settings and probe ratios">采集参数与探头倍率</summary>
+      <div class="generator-grid noise-capture-fields">
+        <label><span data-noise-en="Independent RAW blocks">独立 RAW 记录数</span><input id="quietNoiseBlocks" type="number" min="1" max="200" step="1" value="3"></label>
+        <label><span data-noise-en="Scope timebase (ms/div, used for acquisition)">示波器时基（ms/div，采集按此设置）</span><input id="quietNoiseTimebaseMs" type="number" min="0.001" max="100" step="any" value="1"></label>
+        <label><span data-noise-en="Record window (ms, timebase times 10 divisions)">每条窗口（ms，时基 × 10 格）</span><input id="quietNoiseWindowMs" type="number" min="0.01" max="1000" step="any" value="10" readonly></label>
+        <label><span data-noise-en="Real memory points per channel">每通道真实内存点数</span><select id="quietNoiseMemoryDepth"><option value="10000">10,000</option><option value="100000" selected>100,000</option><option value="1000000">1,000,000</option></select></label>
+        <label id="quietNoiseVoutStateField"><span data-noise-en="VDIFF monitor mode (automatically set before capture)">VDIFF 监控模式（开始前自动设置）</span><select id="quietNoiseVoutSamplePd" disabled><option value="1" selected data-noise-en="Monitoring: T_SAMP_PD=1">监控模式：T_SAMP_PD=1</option></select></label>
+        <label data-quiet-events><span data-noise-en="Expected minimum pulse width (ns)">预计最窄有效脉冲（ns）</span><input id="quietNoisePulseWidthNs" type="number" min="1" max="1000000" step="any" value="100"></label>
+        <label data-quiet-events><span data-noise-en="Required real samples per pulse">每脉冲要求真实采样点</span><input id="quietNoisePointsPerPulse" type="number" min="2" max="100" step="1" value="8"></label>
+        <label data-quiet-events><span data-noise-en="Pulse rising threshold (V)">脉冲上升判据（V）</span><input id="quietNoiseEventHigh" type="number" step="any" value="2.5"></label>
+        <label data-quiet-events><span data-noise-en="Pulse re-arm threshold (V)">脉冲重新就绪判据（V）</span><input id="quietNoiseEventLow" type="number" step="any" value="1"></label>
+      </div>
+        <p id="quietNoisePlan" class="scope-settings-note"></p>
+        <div class="scope-settings-table-wrap"><table class="scope-settings-table"><thead><tr><th data-noise-en="Scope signal">示波器信号</th><th data-noise-en="Physical ratio">物理倍率</th><th>V/div</th><th data-noise-en="Vertical offset (V)">垂直偏移（V）</th></tr></thead><tbody id="quietNoiseScopeChannels"></tbody></table></div>
+        <p class="scope-settings-note" data-noise-en="Read scope settings copies the actual timebase, V/div, offset and probe ratios. Apply table settings writes all of them and reads back the instrument values. Acquisition uses the displayed timebase and never resets it from input frequency or a default record window. The browser remembers these settings. Use DC coupling and Normal acquisition.">“读取示波器设置到本表”会读回实际时基、V/div、偏移和倍率；“应用本表设置并回读”会全部写入并显示仪器实际值。采集使用本表时基，不再按输入频率或默认窗口自动重设。浏览器会记住设置。示波器使用 DC 耦合、Normal 采集。</p>
+      </details>
+      <details id="quietNoiseDecoderSettings" class="scope-settings" hidden><summary data-noise-en="Reconstruction step settings (normally keep the default)">重构步长设置（一般保持默认）</summary>
+        <p class="scope-settings-note" data-noise-en="Each UP adds one step and each DOWN subtracts one step. The default uses the nominal step from the chip readback. An independently calibrated preset can be entered; this test never fits a new step to its own result.">每个 UP 加一步、每个 DOWN 减一步。默认采用芯片回读的名义步长；有独立标定值时可填固定值，本次测试不会用自己的结果重新拟合。</p>
+        <label><span data-noise-en="Step source">步长来源</span><select id="quietNoiseStepSource"><option value="nominal" data-noise-en="Nominal step from current threshold and PGA">当前阈值与 PGA 的名义步长</option><option value="preset" data-noise-en="Independently calibrated fixed values">独立标定的固定步长</option></select></label>
+        <p id="quietNoiseNominalStep" class="scope-settings-note"></p>
+        <div id="quietNoisePresetFields" class="generator-grid" hidden><label><span data-noise-en="Fixed UP step (mV)">UP 固定步长（mV）</span><input id="quietNoiseUpStep" type="number" min="0.000001" max="1000000" step="any" value="32"></label><label><span data-noise-en="Fixed DOWN step (mV)">DOWN 固定步长（mV）</span><input id="quietNoiseDownStep" type="number" min="0.000001" max="1000000" step="any" value="32"></label></div>
+      </details>
+      <details id="quietNoiseChipSettings" class="scope-settings"><summary data-noise-en="Chip settings readback (optional)">芯片设置回读（可选）</summary>
+        <button id="quietNoiseReadChip" type="button" aria-describedby="quietNoiseStartHelp" disabled data-noise-en="Read current chip settings">读取当前芯片设置</button>
+        <p id="quietNoiseChipSnapshot" class="scope-settings-note" role="status"></p>
+      </details>
+      <div id="quietNoisePgaControls" class="noise-monitor">
+        <h3 data-noise-en="16-gain PGA VDIFF waveform capture">16 档 PGA VDIFF 波形采集</h3>
+        <div class="generator-grid">
+          <label><span data-noise-en="RAW records per PGA gain">每档 PGA 记录数</span><input id="quietNoisePgaBlocks" type="number" min="1" max="200" step="1" value="3"></label>
+          <label><span data-noise-en="Settling time after each gain change (s)">每次切档后等待（秒）</span><input id="quietNoisePgaSettle" type="number" min="0" max="30" step="0.1" value="1"></label>
+        </div>
+        <p id="quietNoisePgaPlan" class="scope-settings-note"></p>
+        <p class="scope-settings-note" data-noise-en="Set the external input yourself, for example 1 Vpp at 1 kHz. The amplitude field records your generator setting; actual differential input comes from measured P minus N. The page does not change the generator. Before capture, it automatically routes the selected ASC channel to VOUT, sets T_SAMP_PD=1 and verifies readback. Each PGA captures 3 records by default and saves complete P/N/VDIFF RAW. The original PGA is restored afterwards; monitor mode remains enabled. Keep this page open and BLE connected.">输入由你在发生器上设置，例如 1 Vpp、1 kHz。幅值栏只记录发生器设置，实际差分输入以实测 P−N 为准；网页不控制信号源。开始前自动将所选 ASC 通道接到 VOUT，设置 T_SAMP_PD=1 并回读。默认每档采 3 次，保存完整 P/N/VDIFF RAW；结束后恢复原 PGA，保留监控模式。请保持网页和蓝牙连接。</p>
+      </div>
+      <label class="noise-confirm"><input id="quietNoiseInputConfirmed" type="checkbox"><span id="quietNoiseConfirmText"></span></label>
+      <div class="button-row noise-actions"><button id="quietNoiseStart" class="primary" type="button" aria-describedby="quietNoiseStartHelp" data-noise-en="Start acquisition and save" disabled>开始采集并保存</button><button id="quietNoisePgaStart" type="button" aria-describedby="quietNoisePgaPlan quietNoiseStartHelp" data-noise-en="Start all 16 PGA gains" disabled>开始 16 档 PGA 自动采集</button><button id="quietNoiseStop" type="button" data-noise-en="Stop after current block" hidden disabled>当前记录后停止</button></div>
+      <p id="quietNoiseStartHelp" class="scope-settings-note" role="status"></p>
+      <p id="quietNoiseStatus" class="scope-settings-status idle" role="status" hidden></p>
+      <p id="quietNoiseTiming" class="scope-settings-note" role="status" aria-live="polite"></p>
+      <p id="quietNoiseSavedPath" class="scope-settings-note" hidden></p>
+      <p id="quietNoisePgaRestoration" class="scope-settings-status idle" role="status" aria-live="polite" hidden></p>
+      <div id="quietNoisePgaResults" hidden>
+        <h3 data-noise-en="16-gain PGA VDIFF comparison">16 档 PGA VDIFF 对比</h3>
+        <div class="scope-settings-table-wrap"><table class="scope-settings-table"><thead><tr><th>PGA</th><th data-noise-en="Nominal gain">名义增益</th><th data-noise-en="Saved blocks">已存记录</th><th data-noise-en="Mean (V)">均值（V）</th><th data-noise-en="Within-record RMS (mV)">记录内 RMS（mV）</th><th data-noise-en="Between-record mean RMS (mV)">记录间均值 RMS（mV）</th><th data-noise-en="Periodic scatter (mV)">周期散布（mV）</th><th data-noise-en="Raw Vpp (mV)">原始 Vpp（mV）</th><th data-noise-en="Status">状态</th></tr></thead><tbody id="quietNoisePgaRows"></tbody></table></div>
+      </div>
+      <div id="quietNoisePgaWaveforms" hidden></div>
+      <div id="quietNoiseResult" hidden><h3 data-noise-en="Measured results (sampled windows only)">测量结果（仅已采样窗口）</h3><p id="quietNoiseReliability" class="scope-settings-status warn"></p>
+        <p id="quietNoiseQuietResult" class="scope-settings-status idle" role="status" hidden></p>
+        <p id="quietNoiseVoutRepeatability" class="scope-settings-status idle" hidden></p>
+        <div id="quietNoiseWorkingResults" hidden><p id="quietNoiseWorkingStatus" class="scope-settings-status idle"></p><div class="scope-settings-table-wrap"><table class="scope-settings-table"><thead><tr><th data-noise-en="Working-signal metric">工作信号结果</th><th data-noise-en="Measured value">测量值</th><th data-noise-en="What it means">怎么看</th></tr></thead><tbody id="quietNoiseWorkingMetrics"></tbody></table></div><p id="quietNoiseWorkingDecoder" class="scope-settings-note"></p><div id="quietNoiseWorkingPlot" class="scope-settings-table-wrap" hidden></div><p id="quietNoiseWorkingPlotNote" class="scope-settings-note" hidden></p></div>
+        <div class="scope-settings-table-wrap"><table class="scope-settings-table"><thead><tr><th data-noise-en="Observed signal">观察量</th><th data-noise-en="Mean (V)">均值（V）</th><th data-noise-en="AC RMS (mV)">交流 RMS（mV）</th><th data-noise-en="Raw Vpp (mV)">原始峰峰值（mV）</th></tr></thead><tbody id="quietNoiseSignalResults"></tbody></table></div>
+        <div id="quietNoiseEventTable" class="scope-settings-table-wrap" data-quiet-events><table class="scope-settings-table"><thead><tr><th data-noise-en="Event output">事件输出</th><th data-noise-en="Rising candidates">上升候选数</th><th data-noise-en="Qualified / short pulses">有效宽度 / 短脉冲数</th><th data-noise-en="Events / sampled second">每采样秒事件数</th></tr></thead><tbody id="quietNoiseEventResults"></tbody></table></div>
+        <p id="quietNoiseResultNote" class="scope-settings-note"></p>
+      </div>
+      <p class="scope-settings-note" data-noise-en="Each test is one automation folder with numbered RAW blocks. Original CSV/metadata save to the configured E: source root; one lossless archive is queued on D: only after full completion. Stops/errors retain partial originals and do not claim a completed archive.">每轮一个测试文件夹，里面按记录编号保存 RAW。原始 CSV/元数据保存到配置的 E 盘源目录；整轮完成后才在 D 盘排队生成一个无损压缩包。停止或失败保留部分原件，不算整轮压缩完成。</p>
+    </section>
+
+
+    <section id="generatorSweepPanel" class="panel automation-panel" aria-labelledby="generatorSweepTitle" tabindex="-1">
+      <div class="panel-head"><h2 id="generatorSweepTitle" data-sweep-en="Pulse-output boundary sweep">脉冲输出边界扫描</h2></div>
+      <p class="scope-settings-note" data-sweep-en="Prepare a symmetric triangle wave on the selected generator channel. Sweep its amplitude at a fixed frequency, or its frequency at a fixed amplitude. Each point settles, saves P/N/UP/DOWN RAW, then checks pulses. Amplitude values are generator Vpp; actual chip input is measured as P−N.">先把所选发生器通道设为对称三角波。固定频率扫幅值，或固定幅值扫频率；每档等待稳定后保存 P/N/UP/DOWN 原始波形并判定脉冲。幅值填写发生器端 Vpp，芯片实际输入以实测 P−N 为准。</p>
+      <p id="generatorSweepWiring" class="noise-wiring"></p>
+      <div class="generator-grid">
+        <label><span data-sweep-en="Sweep axis">扫描项目</span><select id="generatorSweepAxis"><option value="amplitude" data-sweep-en="Fixed frequency, sweep amplitude">固定频率，改变幅值</option><option value="frequency" data-sweep-en="Fixed amplitude, sweep frequency">固定幅值，改变频率</option></select></label>
+        <label><span data-sweep-en="ASC chip channel">ASC 被测通道</span><select id="generatorSweepChipChannel"><option value="0">CH0</option><option value="1" selected>CH1</option><option value="2">CH2</option><option value="3">CH3</option></select></label>
+        <label><span data-sweep-en="Step pattern">变化方式</span><select id="generatorSweepSpacing"><option value="linear" data-sweep-en="Equal increments">等差步进</option><option value="percent" data-sweep-en="Percentage per step">每步按百分比变化</option><option value="custom" data-sweep-en="Custom point sequence">自定义逐点列表</option></select></label>
+        <label id="generatorSweepFixedFrequencyField"><span data-sweep-en="Fixed frequency (Hz)">固定频率（Hz）</span><input id="generatorSweepFixedFrequency" type="number" min="1" max="50000000" value="1000" step="any"></label>
+        <label id="generatorSweepFixedAmplitudeField" hidden><span data-sweep-en="Fixed generator amplitude (Vpp)">固定发生器幅值（Vpp）</span><input id="generatorSweepFixedAmplitude" type="number" min="0.001" max="20" value="1" step="any"></label>
+        <label id="generatorSweepStartField"><span id="generatorSweepStartLabel"></span><input id="generatorSweepStartValue" type="number" min="0.001" max="20" value="1" step="any"></label>
+        <label id="generatorSweepEndField"><span id="generatorSweepEndLabel"></span><input id="generatorSweepEndValue" type="number" min="0.001" max="20" value="0.1" step="any"></label>
+        <label id="generatorSweepStepField"><span id="generatorSweepStepLabel"></span><input id="generatorSweepStep" type="number" min="0.000001" value="0.1" step="any"></label>
+        <label id="generatorSweepPercentField" hidden><span data-sweep-en="Step ratio increment (%)">每步倍率增量（%）</span><input id="generatorSweepPercent" type="number" min="0.001" max="10000" value="10" step="any"></label>
+        <label><span data-sweep-en="Settle time after a change (s)">每档变化后等待（秒）</span><input id="generatorSweepSettle" type="number" min="0" max="30" value="0.3" step="any"></label>
+      </div>
+      <label id="generatorSweepCustomField" hidden><span id="generatorSweepCustomLabel"></span><input id="generatorSweepValues" type="text" value="1, 0.8, 0.6, 0.4, 0.2, 0.1" autocomplete="off"></label>
+      <p id="generatorSweepPlan" class="scope-settings-note" role="status"></p>
+      <details id="generatorSweepCaptureSettings" class="scope-settings"><summary data-sweep-en="Acquisition and pulse criteria">采集参数与正常脉冲判据</summary>
+        <div class="generator-grid noise-capture-fields">
+          <label><span data-sweep-en="Normal records needed per point">每档正常确认记录数</span><input id="generatorSweepRepeats" type="number" min="1" max="5" value="2" step="1"></label>
+          <label><span data-sweep-en="Target cycles per record">每条目标周期数</span><input id="generatorSweepCycles" type="number" min="2" max="100" value="4" step="1"></label>
+          <label><span data-sweep-en="Real memory points per channel">每通道真实内存点数</span><select id="generatorSweepMemory"><option value="10000">10,000</option><option value="100000">100,000</option><option value="1000000" selected>1,000,000</option></select></label>
+          <label><span data-sweep-en="Consecutive failed records to confirm">确认异常所需连续记录</span><input id="generatorSweepConfirmations" type="number" min="1" max="5" value="2" step="1"></label>
+          <label><span data-sweep-en="Minimum pulses in each direction per record">每条每方向最少有效脉冲</span><input id="generatorSweepMinEvents" type="number" min="1" max="1000000" value="1" step="1"></label>
+          <label><span data-sweep-en="Allowed wrong-direction fraction (%)">允许错向脉冲比例（%）</span><input id="generatorSweepWrongPercent" type="number" min="0" max="100" value="5" step="any"></label>
+          <label><span data-sweep-en="Allowed short-pulse fraction (%)">允许短脉冲比例（%）</span><input id="generatorSweepShortPercent" type="number" min="0" max="100" value="5" step="any"></label>
+          <label><span data-sweep-en="Minimum pulses/cycle vs first normal frequency point (%)">扫频时每周期脉冲数至少为起始正常档（%）</span><input id="generatorSweepCountPercent" type="number" min="0" max="100" value="80" step="any"></label>
+          <label><span data-sweep-en="Pulse rising threshold (V)">脉冲上升判据（V）</span><input id="generatorSweepEventHigh" type="number" value="2.5" step="any"></label>
+          <label><span data-sweep-en="Pulse re-arm threshold (V)">脉冲重新就绪判据（V）</span><input id="generatorSweepEventLow" type="number" value="1" step="any"></label>
+          <label><span data-sweep-en="Minimum valid pulse width (ns)">最短有效脉冲宽度（ns）</span><input id="generatorSweepPulseWidth" type="number" min="1" max="1000000" value="100" step="any"></label>
+          <label><span data-sweep-en="Real samples required per pulse">每脉冲要求真实采样点</span><input id="generatorSweepPulsePoints" type="number" min="2" max="100" value="8" step="1"></label>
+        </div>
+        <div class="scope-settings-table-wrap"><table class="scope-settings-table"><thead><tr><th data-sweep-en="Scope signal">示波器信号</th><th data-sweep-en="Probe ratio">探头倍率</th><th>V/div</th><th data-sweep-en="Offset (V)">偏移（V）</th></tr></thead><tbody id="generatorSweepScopeChannels"></tbody></table></div>
+        <p class="scope-settings-note" data-sweep-en="Use DC coupling and Normal acquisition. Choose P/N scales for the largest planned input. Insufficient pulse sampling or input coverage is reported as unresolved. Frequency count checks use the first normal point as a reference.">示波器使用 DC 耦合与 Normal 采集。P/N 量程应覆盖本轮最大输入。脉冲采样或输入覆盖不足时显示“无法判定”。扫频的每周期脉冲数与首个正常档比较。</p>
+      </details>
+      <label class="noise-confirm"><input id="generatorSweepStopOnFailure" type="checkbox" checked><span data-sweep-en="Finish the sweep when pulse loss or abnormal output is confirmed">确认无脉冲或脉冲异常后结束扫描</span></label>
+      <label class="noise-confirm"><input id="generatorSweepReady" type="checkbox"><span data-sweep-en="The selected generator channel uses a symmetric triangle. I checked P/N/UP/DOWN wiring, probe ratios and scan limits. The scan changes this generator channel and restores its initial settings on exit.">所选发生器通道已设为对称三角波，已核对 P/N/UP/DOWN 接线、探头倍率和扫描范围。本轮改变该发生器通道，退出时恢复开始前设置。</span></label>
+      <div class="button-row noise-actions"><button id="generatorSweepStart" type="button" class="primary" disabled data-sweep-en="Start sweep and save">开始扫描并保存</button><button id="generatorSweepStop" type="button" disabled hidden data-sweep-en="Stop after the current point">当前档后停止</button></div>
+      <p id="generatorSweepStartHelp" class="scope-settings-note" role="status"></p>
+      <p id="generatorSweepStatus" class="scope-settings-status idle" role="status" aria-live="polite" hidden></p>
+      <p id="generatorSweepSavedPath" class="scope-settings-note" hidden></p>
+      <div id="generatorSweepResults" hidden><p id="generatorSweepBoundary" class="scope-settings-status idle" role="status"></p><div class="scope-settings-table-wrap"><table class="scope-settings-table"><thead><tr><th>#</th><th data-sweep-en="Generator frequency (Hz)">发生器频率（Hz）</th><th data-sweep-en="Generator Vpp (V)">发生器幅值（Vpp）</th><th data-sweep-en="Measured P−N Vpp (V)">实测 P−N（Vpp）</th><th>UP / DOWN</th><th data-sweep-en="Verdict">判定</th><th data-sweep-en="Reason">原因</th></tr></thead><tbody id="generatorSweepRows"></tbody></table></div></div>
+      <p class="scope-settings-note" data-sweep-en="A boundary is the interval between a measured normal point and a confirmed failed point. Each point retains full RAW and readbacks in one sweep folder. Completed sweeps request a lossless archive. Pauses and failures retain partial originals.">边界报告给出实测正常档与确认异常档之间的区间。每档保存完整 RAW 和仪器回读，整轮放在一个文件夹；完成后请求无损归档，停止或出错保留部分原件。</p>
+    </section>
+
+
     <section id="t06Baseline" class="panel automation-panel" aria-labelledby="t06Title">
-      <div class="panel-head automation-heading"><div><p class="automation-eyebrow" data-t06-en="SINGLE CONDITION">单组采集</p><h2 id="t06Title" data-t06-en="T06 · CH1 threshold baseline">T06 · CH1 阈值自动化基线</h2></div><span class="automation-badge" data-t06-en="2 cycles · Raw data + assessment">两周期 · 原始数据与判定分开保存</span></div>
+      <div class="panel-head automation-heading"><div><p class="automation-eyebrow" data-t06-en="SINGLE CONDITION">单组采集</p><h2 id="t06Title" data-t06-en="T06 · Selectable ASC channel threshold baseline">T06 · 可选ASC通道阈值自动化基线</h2></div><span class="automation-badge" data-t06-en="2 cycles · Raw data + assessment">两周期 · 原始数据与判定分开保存</span></div>
       <p class="scope-settings-note automation-intro" data-t06-en="Fix one input, PGA and VRH setting, then sweep thresholds. T06 saves two cycles per threshold, targeting 100,000 real points per channel; the actual count follows the instrument limit.">固定一组输入、PGA 与 VRH，逐档扫描阈值。每档保存两个周期，目标每通道 10 万真实点，受仪器限制时保存实际最大点数。</p>
 
       <div class="automation-config-grid">
       <section class="scope-settings automation-card" aria-labelledby="t06ConditionsTitle">
         <div class="scope-settings-heading"><h3 id="t06ConditionsTitle" data-t06-en="Run conditions">本轮测试条件</h3></div>
         <div class="scope-capture-fields">
-        <label><span data-t06-en="CH1 PGA gain">CH1 PGA 增益</span>
+        <label><span data-t06-en="ASC chip channel · single run only">ASC芯片通道 · 仅单组</span><select id="t06ChipChannel"><option value="0">ASC CH0</option><option value="1" selected>ASC CH1</option><option value="2">ASC CH2</option><option value="3">ASC CH3</option></select></label>
+        <label><span data-t06-en="Selected ASC channel PGA gain">所选ASC通道 PGA 增益</span>
           <select id="t06GainCode">
             <option value="current" data-t06-en="Keep current">保持当前</option>
             <option value="0">0x0 · 0.5×</option><option value="1">0x1 · 0.667×</option>
@@ -404,6 +540,16 @@
         <label><span data-t06-en="End threshold (mV)">结束阈值（mV）</span><input id="t06EndMv" type="number" min="8" max="2040" step="8" value="2040" required></label>
         </div>
         <p class="scope-settings-note" data-t06-en="Threshold encoding: 0x01 = 8 mV; 0xFF = 2040 mV. New sweeps cover codes 0x01–0xFF. Resumed runs retain their saved code mapping.">阈值编码：0x01 = 8 mV，0xFF = 2040 mV。新扫档使用 0x01–0xFF；续扫保持原记录的编码。</p>
+        <p class="scope-settings-note" data-t06-en="Connect scope CH1/CH2/CH3/CH4 to the selected ASC channel P/N/UP/DP signals. Selecting a channel changes register access, not physical wiring. The batch and 16-PGA comparison below remain on ASC CH1. Resume uses the saved channel.">示波器CH1/CH2/CH3/CH4分别接所选ASC通道的P/N/UP/DP。下拉选择改变寄存器读写，不会改变物理接线；下方批量和16档PGA对比仍使用ASC CH1。续扫沿用保存的通道。</p>
+        <details class="automation-details"><summary data-t06-en="Standalone pruning · optional">单组剪枝 · 可选</summary><div class="automation-details-body">
+          <label><input id="t06PruningEnabled" type="checkbox"><span data-t06-en="Enable explicit pruning for this single run">本单组启用明确剪枝规则</span></label>
+          <div class="scope-capture-fields">
+            <label><span data-t06-en="Peak estimate formula">峰值估算公式</span><select id="t06PruningVoltageFormula"><option value="biased-differential">2.7 V + Vpp/2 × PGA</option><option value="user-common-mode-times-gain">(Vpp/2 + 2.7 V) × PGA</option></select></label>
+            <label><span data-t06-en="Nominal DAC threshold limit">DAC名义阈值上限</span><select id="t06PruningThresholdFormula"><option value="input-times-gain">Vpp × PGA</option><option value="input-divided-by-gain">Vpp / PGA</option></select></label>
+          </div>
+          <p id="t06PruningSummary" class="scope-settings-note"></p>
+          <p class="scope-settings-note" data-t06-en="Disabled by default for new-board inspection. When enabled: skip a condition above the 4.78 V engineering peak estimate; prune high codes above the selected limit or after five successful zero-UP/zero-DOWN captures. Errors are not zero pulses. Rules and skipped reasons are saved; skipped codes are not measured.">新板检查默认不剪枝。启用后：工程估算峰值超过4.78 V整组跳过；阈值超过所选上限，或连续五档成功采集均无UP/DOWN事件时剪掉后续码。错误不算零脉冲，规则与跳过原因保存，跳过不算实测。</p>
+        </div></details>
         <div class="scope-settings-heading automation-subheading"><h3 data-t06-en="Internal power conditions · single run only">芯片内部功耗 · 仅本单组使用</h3></div>
         <div class="scope-capture-fields" id="t06PowerFields"></div>
         <p class="scope-settings-note" data-t06-en="Five independent internal power settings, 25%–200%. Keep current reads the setting at startup. The selected levels are applied and verified before acquisition, then held fixed during the sweep.">五项内部功耗可分别选择 25%–200%。保持当前会在开始时回读。采集前应用并校验所选挡位，整轮固定使用。</p>
@@ -416,11 +562,12 @@
 
       </section>
       <section class="scope-settings automation-card" aria-labelledby="t06ScopeSettingsTitle">
-        <div class="scope-settings-heading"><h3 id="t06ScopeSettingsTitle" data-t06-en="Oscilloscope channels and trigger">示波器通道与触发</h3></div><p class="scope-settings-note" data-t06-en="Shared with the batch below. CH1–CH4 reset to ×10 before every condition.">下方批量测试共用这组设置，每组开始前四路重新设为 ×10。</p>
+        <div class="scope-settings-heading"><h3 id="t06ScopeSettingsTitle" data-t06-en="Oscilloscope channels and trigger">示波器通道与触发</h3></div><p class="scope-settings-note" data-t06-en="Shared with the batch below. Each scope input has its own probe ratio; select the actual physical probe attenuation.">下方批量共用这组示波器设置；每路可分别选择探头倍率，必须与实际物理探头衰减一致。</p>
         <div class="scope-settings-table-wrap">
           <table class="scope-settings-table">
             <thead><tr>
               <th scope="col" data-t06-en="Channel">通道</th>
+              <th scope="col" data-t06-en="Physical probe ratio">物理探头倍率</th>
               <th scope="col" data-t06-en="Vertical scale">垂直量程</th>
               <th scope="col" data-t06-en="Vertical offset">垂直偏移</th>
             </tr></thead>
@@ -428,11 +575,12 @@
           </table>
         </div>
         <div class="button-row scope-capture-actions">
-          <button id="t06Ch1ProbeOneBtn" type="button" data-t06-en="Set CH1 to ×1">设 CH1 为 ×1</button>
-          <button id="t06Ch1ProbeTenBtn" type="button" data-t06-en="Set CH1 to ×10">设 CH1 为 ×10</button>
+          <label><span data-t06-en="Scope probe to apply now">立即应用的示波器通道</span><select id="t06ProbeChannel"><option value="1">CH1</option><option value="2">CH2</option><option value="3">CH3</option><option value="4">CH4</option></select></label>
+          <button id="t06Ch1ProbeOneBtn" type="button" data-t06-en="Apply selected scope channel ×1">所选示波器通道设×1</button>
+          <button id="t06Ch1ProbeTenBtn" type="button" data-t06-en="Apply selected scope channel ×10">所选示波器通道设×10</button>
         </div>
         <p id="t06Ch1ProbeStatus" class="scope-settings-status idle" role="status" aria-live="polite" hidden></p>
-        <p class="scope-settings-note" data-t06-en="Every start or resume resets CH1–CH4 probe attenuation to ×10, reapplies scale and offset, and verifies each channel before generator output starts.">每次开始或续跑都会将 CH1–CH4 探头倍率重新设为 ×10，再应用量程和偏置；四路回读确认后才开启发生器输出。</p>
+        <p class="scope-settings-note" data-t06-en="Each start applies the four selected probe ratios, scale and offset, and verifies readback before generator output starts. Resume retains saved ratios (legacy records default to ×10). Do not select ×1 merely to suppress a mismatch when the physical probe is ×10.">开始时按四路所选倍率应用量程、偏移并回读，确认后才开启发生器输出。续扫沿用保存倍率，旧记录默认×10。物理探头为×10时，不能仅为绕过报错改选×1。</p>
         <div class="scope-capture-fields">
           <label><span data-t06-en="Target saved points per channel">每通道目标保存点数</span>
             <select id="t06MemoryDepth" aria-describedby="t06MemoryDepthNote">
@@ -488,7 +636,7 @@
           <h3 id="t06PgaRulesTitle" data-pga-en="Input-referred pruning">按输入折算阈值剪枝</h3>
           <p class="scope-settings-note" data-pga-en="Input-referred threshold = nominal threshold ÷ PGA. Skip higher codes only when that value exceeds 1 Vpp; equality is retained. For example, 64 mV ÷ 0.25 = 256 mV, still below this input. At 0.25×, keep 248 mV (0x1F), then skip 256 mV (0x20) and above because 256 mV ÷ 0.25 = 1.024 V.">输入折算阈值＝设定阈值 ÷ PGA，超过输入的 1 Vpp 才跳过更高码值，恰好相等仍测。例如 64 mV ÷ 0.25＝256 mV，当前输入足够；0.25× 时测至 248 mV（0x1F），256 mV（0x20）折算为 1.024 V，之后不再测。</p>
           <p class="scope-settings-note" data-pga-en="Keep the five consecutive successful captures with zero UP and zero DOWN crossings, then prune the remaining tail. Transfer and analysis errors do not count as empty captures. The 4.78 V estimated-peak rule is retained; all 16 PGA codes pass it at 1 Vpp.">连续五档成功采集均无 UP、DOWN 事件时，保留这五档并剪掉余下高码；传输或计算报错不算无脉冲。保留 4.78 V 峰值估算剪枝，此输入下 16 档均不会触发整组跳过。</p>
-          <p class="scope-settings-note" data-pga-en="Use the oscilloscope settings above: reset all four probes to ×10 before each PGA condition; save two cycles, targeting 100,000 real points per channel by default. RAW CSV, screenshot and threshold assessment remain separate.">共用上方示波器配置：每组重设四路 ×10，每档保存两周期，默认目标十万真实点／通道。原始 CSV、截图与阈值计算结果分别保存。</p>
+          <p class="scope-settings-note" data-pga-en="Use the four selected scope probe ratios above and retain ASC CH1. Save two cycles, targeting 100,000 real points per channel by default. RAW CSV, screenshot and threshold assessment remain separate.">共用上方四路所选探头倍率，芯片仍使用ASC CH1；每档保存两周期，默认目标十万真实点／通道。原始CSV、截图与阈值计算结果分别保存。</p>
         </section>
         <section class="automation-card" aria-labelledby="t06PgaPairsTitle">
           <h3 id="t06PgaPairsTitle" data-pga-en="Compare normal and low-noise modes at matched gain">普通／低噪声需按相同增益比较</h3>
@@ -575,8 +723,8 @@
     </section>
 
     <section id="scopeAnalogMonitor" class="panel scope-analog-monitor" aria-labelledby="scopeAnalogTitle">
-      <div class="panel-head"><h2 id="scopeAnalogTitle">CH1 PGA 增益测试 · VOUT 模拟监控</h2></div>
-      <p class="scope-settings-note">在此选择 CH1 PGA_GAIN 并点击“应用 CH1 PGA 并回读”，只写增益位；再选择通道1监控及连续波形模式，点击“应用并回读监控模式”。下方 ASC 四通道配置也可设置 CH1，但会写入该通道其他可写位域。示波器接芯片 VOUT 引脚观察。切换下拉框本身不会写入芯片。VOUT 是内部 VDIFF 监控节点，不能直接视为已校准的 PGA 输出。</p>
+      <div class="panel-head"><h2 id="scopeAnalogTitle" data-noise-en="CH1 PGA and manual diagnostics">CH1 PGA 与手动诊断</h2></div>
+      <p class="scope-settings-note" data-noise-en="Apply CH1 PGA changes only the gain bits. For repeated VDIFF captures across 16 gains, open VDIFF / working-signal tests and choose the ASC channel there.">应用 CH1 PGA 时只写增益位。比较 16 档 VDIFF 波形请打开“VDIFF／工作信号测试”，在该面板选择 ASC 通道。</p>
       <div class="scope-capture-fields">
         <label>芯片 CH1 PGA_GAIN（只修改 bits 5:2）
           <select id="scopePgaGainSelect">
@@ -596,19 +744,22 @@
         <button id="scopePgaApplyBtn" type="button">应用 CH1 PGA 并回读</button>
       </div>
       <p id="scopePgaStatus" class="scope-settings-status idle" role="status" aria-live="polite">选择档位后点击应用才会写入芯片；这里只修改 CH1_CTRL 的 PGA_GAIN 位域。</p>
+      <details id="scopeAnalogAdvanced" class="scope-settings"><summary data-noise-en="Manual VOUT register settings (PGA diagnostics)">手动 VOUT 寄存器设置（PGA 诊断）</summary>
       <div class="scope-capture-fields">
-        <label>VDIFF 监控输出 TOUT_SEL [0x00 bits 15:13]
-          <select id="scopeToutSelect"><option value="0">关闭 000b</option><option value="5">通道1 → VOUT 101b</option><option value="4" disabled>当前通道0 100b（只读）</option><option value="6" disabled>当前通道2 110b（只读）</option><option value="7" disabled>当前通道3 111b（只读）</option></select>
+        <label><span data-noise-en="VDIFF monitor output TOUT_SEL [0x00 bits 15:13]">VDIFF 监控输出 TOUT_SEL [0x00 bits 15:13]</span>
+          <select id="scopeToutSelect"><option value="0" data-noise-en="Off 000b">关闭 000b</option><option value="4" data-noise-en="ASC CH0 → VOUT 100b">ASC CH0 → VOUT 100b</option><option value="5" data-noise-en="ASC CH1 → VOUT 101b">ASC CH1 → VOUT 101b</option><option value="6" data-noise-en="ASC CH2 → VOUT 110b">ASC CH2 → VOUT 110b</option><option value="7" data-noise-en="ASC CH3 → VOUT 111b">ASC CH3 → VOUT 111b</option></select>
         </label>
-        <label>采样控制 T_SAMP_PD [0x02 bit 11]
-          <select id="scopeSamplePd"><option value="0">正常采样 0</option><option value="1">连续波形观察 1</option></select>
+        <label><span data-noise-en="Sampling control T_SAMP_PD [0x02 bit 11]">采样控制 T_SAMP_PD [0x02 bit 11]</span>
+          <select id="scopeSamplePd"><option value="0" data-noise-en="0 · Normal sampling">0 · 正常采样</option><option value="1" data-noise-en="1 · Continuous waveform diagnostic">1 · 连续波形诊断</option></select>
         </label>
       </div>
       <div class="button-row scope-capture-actions">
-        <button id="scopeAnalogReadBtn" type="button">读取芯片监控模式</button>
-        <button id="scopeAnalogApplyBtn" type="button">应用并回读监控模式</button>
+        <button id="scopeAnalogReadBtn" type="button" data-noise-en="Read monitor registers">读取芯片监控模式</button>
+        <button id="scopeAnalogApplyBtn" type="button" data-noise-en="Apply and read back monitor settings">应用并回读监控模式</button>
       </div>
-      <p id="scopeAnalogStatus" class="scope-settings-status idle" role="status" aria-live="polite">切换选项本身不会写芯片。T_SAMP_PD=1 时，资料称 VOUT 可连续观察输入变化、正常采样被抑制；测完请恢复 0 并关闭监控。</p>
+      <p id="scopeAnalogStatus" class="scope-settings-status idle" role="status" aria-live="polite"></p>
+      <p class="scope-settings-note" data-noise-en="For continuous CH1 PGA capture, route ASC CH1 to VOUT and apply sampling state 1. This pauses normal sampling. After diagnostics, restore 0 and turn off VOUT.">手动保存 CH1 PGA 连续波形时，选 ASC CH1 → VOUT 并应用状态 1，此时芯片暂停正常采样。诊断完恢复 0 并关闭 VOUT。</p>
+      </details>
     </section>
 
     <section class="panel channel-control-panel">
@@ -1142,9 +1293,11 @@
     </section>
   </main>
 
-  <script src="./app.js?v=20261201-e-raw-d-archive"></script>
-  <script src="./t06_baseline.js?v=20261201-e-raw-d-archive"></script>
-  <script src="./t06_batch.js?v=20261201-e-raw-d-archive"></script>
-  <script src="./t06_pga_compare.js?v=20261201-e-raw-d-archive"></script>
+  <script src="./assets/js/app.js?v=20261203-quiet-vdiff-mode"></script>
+  <script src="./assets/js/t06_baseline.js?v=20261201-t06-chip-channel-pruning"></script>
+  <script src="./assets/js/t06_batch.js?v=20261201-t06-chip-channel-pruning"></script>
+  <script src="./assets/js/t06_pga_compare.js?v=20261201-t06-chip-channel-pruning"></script>
+  <script src="./assets/js/quiet_noise.js?v=20261203-quiet-vdiff-mode"></script>
+  <script src="./assets/js/generator_sweep.js?v=20261203-generator-sweep"></script>
 </body>
 </html>

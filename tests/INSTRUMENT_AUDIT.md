@@ -36,8 +36,8 @@ SCPI 语法参照已下载的官方资料：鼎阳 SPD3303X Quick Start 的 Remo
 ## 复现方法
 
 ```text
-python -m unittest discover -s tests -v
-node --check app.js
+py -3.14 -m unittest discover -s tests -v
+node --check assets/js/app.js
 node tests/scope_settings_browser.cjs
 node tests/instrument_integration.cjs
 git diff --check

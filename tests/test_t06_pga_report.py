@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from t06_pga_report import PROFILE, input_amplitude_diagnostic, write_comparison_report
-from t06_pruning import PGA_GAINS
+from asc_test.analysis.t06_pga_report import PROFILE, input_amplitude_diagnostic, write_comparison_report
+from asc_test.automation.t06_pruning import PGA_GAINS
 
 
 class PgaReportTests(unittest.TestCase):

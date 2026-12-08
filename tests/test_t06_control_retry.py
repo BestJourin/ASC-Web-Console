@@ -10,9 +10,9 @@ from unittest.mock import Mock, patch
 import test_scope_bridge as scope_tests
 import test_t06_baseline as baseline_tests
 from scope_bridge import RigolScope
-from t06_baseline import (ScopeControlError, T06_CONTROL_ATTEMPTS, WaveformReadError,
+from asc_test.automation.t06_baseline import (ScopeControlError, T06_CONTROL_ATTEMPTS, WaveformReadError,
                           committed_capture, load_checkpoint, resume_info, scope_control, start_scope)
-from threshold_encoding import LEGACY_THRESHOLD_ENCODING
+from asc_test.automation.threshold_encoding import LEGACY_THRESHOLD_ENCODING
 
 
 class ScopeControlRetryTests(unittest.TestCase):
@@ -22,7 +22,7 @@ class ScopeControlRetryTests(unittest.TestCase):
         scope.acquisition.side_effect = [TimeoutError('first timeout'),
                                          ScopeControlError('second timeout'), wanted]
         notices = []
-        with patch('t06_baseline.time.sleep') as sleep:
+        with patch('asc_test.automation.t06_baseline.time.sleep') as sleep:
             actual = scope_control(scope, {'type': 'acquisition-read'},
                                    on_retry=lambda **fields: notices.append(fields))
         self.assertIs(actual, wanted)
@@ -38,7 +38,7 @@ class ScopeControlRetryTests(unittest.TestCase):
         scope = Mock()
         scope.acquisition.side_effect = TimeoutError('response to *IDN? timed out')
         notices = []
-        with patch('t06_baseline.time.sleep'):
+        with patch('asc_test.automation.t06_baseline.time.sleep'):
             with self.assertRaisesRegex(ScopeControlError, r'6 fresh connections.*\*IDN\?'):
                 scope_control(scope, {'type': 'acquisition-read'},
                               on_retry=lambda **fields: notices.append(fields))
@@ -52,7 +52,7 @@ class ScopeControlRetryTests(unittest.TestCase):
             with self.subTest(error=str(error)):
                 scope = Mock()
                 scope.acquisition.side_effect = error
-                with patch('t06_baseline.time.sleep') as sleep:
+                with patch('asc_test.automation.t06_baseline.time.sleep') as sleep:
                     with self.assertRaises(type(error)) as caught:
                         scope_control(scope, {'type': 'acquisition-read'})
                 self.assertIs(caught.exception, error)
@@ -71,7 +71,7 @@ class ScopeControlRetryTests(unittest.TestCase):
         scope = Mock()
         wanted = {'identity': 'RIGOL,MHO5054,SIM,1', 'triggerStatus': 'RUN', 'memoryDepth': 100000}
         scope.acquisition.side_effect = [TimeoutError('RUN status timed out'), {'acquisition': wanted}]
-        with patch('t06_baseline.time.sleep'):
+        with patch('asc_test.automation.t06_baseline.time.sleep'):
             actual = start_scope(scope, (100000,))
         self.assertIs(actual, wanted)
         self.assertEqual(scope.acquisition.call_count, 2)

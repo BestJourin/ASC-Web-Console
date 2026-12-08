@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from latency_analysis import analyze_latency
+from asc_test.analysis.latency_analysis import analyze_latency
 
 
 class LatencyAnalysisTests(unittest.TestCase):
@@ -18,7 +18,7 @@ class LatencyAnalysisTests(unittest.TestCase):
         def csv(path, expected):
             self.assertEqual(expected, 3200)
             return traces[int(path.stem.rsplit("CH", 1)[1])]
-        with patch("latency_analysis.read_csv", side_effect=csv):
+        with patch("asc_test.analysis.latency_analysis.read_csv", side_effect=csv):
             return analyze_latency(Path("unused"), "latency_1", self.metadata)
 
     def traces(self, dt=2e-9, pulse=True, invert=False):
@@ -133,7 +133,7 @@ class LatencyAnalysisTests(unittest.TestCase):
         def csv(path, expected):
             self.assertEqual(expected, 10000)
             return traces[int(path.stem.rsplit("CH", 1)[1])]
-        with patch("latency_analysis.read_csv", side_effect=csv):
+        with patch("asc_test.analysis.latency_analysis.read_csv", side_effect=csv):
             result = analyze_latency(Path("unused"), "latency_1", self.metadata)
         self.assertEqual(result["status"], "measured", result.get("reason"))
         self.assertEqual(result["matchedPulses"], 5)

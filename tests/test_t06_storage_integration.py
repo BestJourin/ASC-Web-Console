@@ -7,12 +7,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from run_storage import configure_storage, logical_id, resolve_id
-from t06_baseline import BaselineRun, load_checkpoint, resume_info, serve_t06
-from t06_batch import BatchStore, register_batch_child
-from t06_pga_report import PROFILE, write_comparison_report
-from threshold_encoding import THRESHOLD_ENCODING
-from t06_pruning import DEFAULT_PRUNING_POLICY
+from asc_test.storage.run_storage import configure_storage, logical_id, resolve_id
+from asc_test.automation.t06_baseline import BaselineRun, load_checkpoint, resume_info, serve_t06
+from asc_test.automation.t06_batch import BatchStore, register_batch_child
+from asc_test.analysis.t06_pga_report import PROFILE, write_comparison_report
+from asc_test.automation.threshold_encoding import THRESHOLD_ENCODING
+from asc_test.automation.t06_pruning import DEFAULT_PRUNING_POLICY
 
 
 CHIP = {"ch1Ctrl": 0x010d, "glbCtrl0": 0x040c, "glbCtrl1": 0, "pwCtrl": 0xb6db}
@@ -53,7 +53,7 @@ class GroupedT06Tests(unittest.TestCase):
         self.assertEqual(group["runName"], run.run_name)
         self.assertEqual(group["actualStatus"], "running")
         register_batch_child(self.root, {"batchId": batch["id"], "jobId": job["id"]}, run.run_name)
-        with patch("t06_baseline.request_archive") as archive:
+        with patch("asc_test.automation.t06_baseline.request_archive") as archive:
             run.end("aborted", "offline interruption")
             archive.assert_not_called()
         group = json.loads((run.path / "group.json").read_text(encoding="utf-8"))
@@ -103,7 +103,7 @@ class GroupedT06Tests(unittest.TestCase):
     def test_batch_save_group_sync_failure_is_explicit(self):
         batch = self.batch()
         path, manifest = self.store.load(batch["id"])
-        with patch("t06_batch.sync_batch_groups", side_effect=OSError("group metadata disk full")):
+        with patch("asc_test.automation.t06_batch.sync_batch_groups", side_effect=OSError("group metadata disk full")):
             with self.assertRaisesRegex(OSError, "group metadata disk full"):
                 self.store.save(path, manifest)
 
@@ -140,10 +140,10 @@ class GroupedT06Tests(unittest.TestCase):
             "thresholdEncoding": THRESHOLD_ENCODING,
             "batchContext": {"batchId": batch["id"], "jobId": job["id"]}},
             CHIP, job["settings"], 1, 255, "offline-archive-test")
-        with patch("t06_baseline.validate_pruned_completion"), patch("t06_baseline.request_archive") as archive:
+        with patch("asc_test.automation.t06_baseline.validate_pruned_completion"), patch("asc_test.automation.t06_baseline.request_archive") as archive:
             run.end("complete")
             archive.assert_not_called()
-        with patch("t06_baseline.request_archive", side_effect=OSError("archive drive full")) as archive:
+        with patch("asc_test.automation.t06_baseline.request_archive", side_effect=OSError("archive drive full")) as archive:
             run.end("aborted", "interrupted")
             run.end("failed", "capture failed")
             archive.assert_not_called()
@@ -161,10 +161,10 @@ class GroupedT06Tests(unittest.TestCase):
             def close(self):
                 pass
         client = Client()
-        with patch("t06_baseline.receive", return_value={"type": "start", "protocol": 11}), \
-                patch("t06_baseline.preflight_storage", side_effect=OSError("source drive unavailable")), \
-                patch("t06_baseline.BaselineRun") as create, \
-                patch("t06_baseline.scope_control") as instrument:
+        with patch("asc_test.automation.t06_baseline.receive", return_value={"type": "start", "protocol": 11}), \
+                patch("asc_test.automation.t06_baseline.preflight_storage", side_effect=OSError("source drive unavailable")), \
+                patch("asc_test.automation.t06_baseline.BaselineRun") as create, \
+                patch("asc_test.automation.t06_baseline.scope_control") as instrument:
             serve_t06(client, SimpleNamespace(runs_directory=self.root), None, None, "offline")
         create.assert_not_called()
         instrument.assert_not_called()
@@ -179,7 +179,7 @@ class GroupedT06Tests(unittest.TestCase):
         raw = run.path / "code_01_0008mV" / "CH1.csv"
         before = raw.read_bytes()
         failure = {"state": "error", "error": "compression helper unavailable"}
-        with patch("t06_baseline.request_archive", return_value=failure), self.assertLogs(level="ERROR"):
+        with patch("asc_test.automation.t06_baseline.request_archive", return_value=failure), self.assertLogs(level="ERROR"):
             run.end("complete")
         self.assertEqual(run.manifest["status"], "complete")
         self.assertFalse(run.marker.exists())
@@ -190,7 +190,7 @@ class GroupedT06Tests(unittest.TestCase):
         for entry in manifest["jobs"]:
             entry["status"] = "complete"
         self.store.save(path, manifest)
-        with patch("t06_batch.request_archive", return_value=failure), self.assertLogs(level="ERROR"):
+        with patch("asc_test.automation.t06_batch.request_archive", return_value=failure), self.assertLogs(level="ERROR"):
             result = self.store.archive_checkpoint(path, manifest)
         self.assertEqual(result, failure)
         saved = json.loads((path / "batch.json").read_text(encoding="utf-8"))
@@ -236,7 +236,7 @@ class GroupedT06Tests(unittest.TestCase):
         self.commit_offline_captures(run, 5)
         final["runName"] = run.run_name
         self.store.save(path, manifest)
-        with patch("t06_baseline.request_archive") as child_archive:
+        with patch("asc_test.automation.t06_baseline.request_archive") as child_archive:
             run.end("complete")
         child_archive.assert_not_called()
         return batch, path, final, run
@@ -245,7 +245,7 @@ class GroupedT06Tests(unittest.TestCase):
         batch, path, job, run = self.batch_with_final_complete_child()
         command = {"type": "finish-job", "protocol": 1, "batchId": batch["id"], "jobId": job["id"]}
         raw_before = (run.path / "run.json").read_bytes()
-        with patch("t06_batch.request_archive", return_value={"state": "queued"}) as archive:
+        with patch("asc_test.automation.t06_batch.request_archive", return_value={"state": "queued"}) as archive:
             state, result = self.store.command(command)
             self.assertEqual(state, "job-finished")
             self.assertEqual(result["batch"]["status"], "complete")
@@ -259,7 +259,7 @@ class GroupedT06Tests(unittest.TestCase):
     def test_status_reconciliation_discovers_final_child_and_queues_once(self):
         batch, path, _, _ = self.batch_with_final_complete_child()
         command = {"type": "status", "protocol": 1, "batchId": batch["id"]}
-        with patch("t06_batch.request_archive", return_value={"state": "queued"}) as archive:
+        with patch("asc_test.automation.t06_batch.request_archive", return_value={"state": "queued"}) as archive:
             _, result = self.store.command(command)
             self.assertEqual(result["batch"]["status"], "complete")
             archive.assert_called_once_with(path)
@@ -277,7 +277,7 @@ class GroupedT06Tests(unittest.TestCase):
                 self.commit_offline_captures(run, 1)
                 csv_path = run.path / "code_01_0008mV" / "CH1.csv"
                 before = csv_path.read_bytes()
-                with patch("t06_baseline.request_archive") as archive:
+                with patch("asc_test.automation.t06_baseline.request_archive") as archive:
                     run.end(status, "not finished")
                 archive.assert_not_called()
                 self.assertTrue(run.marker.exists())
@@ -287,7 +287,7 @@ class GroupedT06Tests(unittest.TestCase):
     def test_batch_abort_failed_checkpoint_and_partial_comparison_report_do_not_queue(self):
         batch = self.batch(profile=PROFILE, gainCodes=list(range(16)))
         path, manifest = self.store.load(batch["id"])
-        with patch("t06_batch.request_archive") as archive:
+        with patch("asc_test.automation.t06_batch.request_archive") as archive:
             _, result = self.store.command({"type": "abort", "protocol": 1, "profile": PROFILE, "batchId": batch["id"]})
             self.assertEqual(result["batch"]["status"], "aborted")
             path, manifest = self.store.load(batch["id"], profile=PROFILE)
@@ -306,7 +306,7 @@ class GroupedT06Tests(unittest.TestCase):
         batch = self.batch()
         path, manifest = self.store.load(batch["id"])
         manifest["status"] = "complete"
-        with patch("t06_batch.request_archive") as archive:
+        with patch("asc_test.automation.t06_batch.request_archive") as archive:
             result = self.store.archive_checkpoint(path, manifest)
         archive.assert_not_called()
         self.assertFalse(result["queued"])
@@ -315,7 +315,7 @@ class GroupedT06Tests(unittest.TestCase):
         batch, path, job, run = self.batch_with_final_complete_child()
         raw = run.path / "code_01_0008mV" / "CH1.csv"
         before = raw.read_bytes()
-        with patch("t06_batch.request_archive", side_effect=OSError("archive drive full")), self.assertLogs(level="ERROR"):
+        with patch("asc_test.automation.t06_batch.request_archive", side_effect=OSError("archive drive full")), self.assertLogs(level="ERROR"):
             _, result = self.store.command({"type": "finish-job", "protocol": 1, "batchId": batch["id"], "jobId": job["id"]})
         self.assertEqual(result["batch"]["status"], "complete")
         self.assertEqual(result["batch"]["archiveRequestError"], "archive drive full")
@@ -329,7 +329,7 @@ class GroupedT06Tests(unittest.TestCase):
         raw = run.path / "code_01_0008mV" / "CH1.csv"
         raw_before = raw.read_bytes()
         run_before = (run.path / "run.json").read_bytes()
-        with patch("t06_batch.request_archive", side_effect=OSError("archive storage unavailable")) as failed, \
+        with patch("asc_test.automation.t06_batch.request_archive", side_effect=OSError("archive storage unavailable")) as failed, \
                 self.assertLogs(level="ERROR"):
             _, result = self.store.command(finish)
         failed.assert_called_once_with(path)
@@ -344,7 +344,7 @@ class GroupedT06Tests(unittest.TestCase):
             self.assertNotIn("archiveRequestError", saved)
             return {"state": "queued"}
 
-        with patch("t06_batch.request_archive", side_effect=recovered_request) as archive:
+        with patch("asc_test.automation.t06_batch.request_archive", side_effect=recovered_request) as archive:
             _, recovered = self.store.command(status)
             self.assertEqual(recovered["batch"]["status"], "complete")
             self.assertNotIn("archiveRequestError", recovered["batch"])

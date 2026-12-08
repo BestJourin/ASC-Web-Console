@@ -64,7 +64,35 @@ const server = http.createServer((request, response) => {
     assert.equal(registers.gainReadback, 0x0115);
     assert.equal(registers.pga.gainCode, 5);
     assert.deepEqual(registers.writes.map(({ addr, mask }) => [addr, mask]),
-      [[0, 0xe000], [2, 0x0800], [0x16, 0x003c], [0, 0xe000], [2, 0x0800]]);
+      [[0, 0xe000], [2, 0xba00], [0x16, 0x003c], [0, 0xe000], [2, 0x0800]]);
+    const monitorChannels = await page.evaluate(async () => {
+      const results = [];
+      let globals = [0x000c, 0xb240];
+      const writes = [];
+      sendRegReq = async request => {
+        const index = request.addr === 0 ? 0 : 1;
+        if (request.op !== REG.READ) {
+          writes.push({ addr: request.addr, mask: request.mask });
+          globals[index] = (globals[index] & ~request.mask) | (request.value & request.mask);
+        }
+        return { status: REG.OK, value: globals[index] };
+      };
+      for (const channel of [0, 1, 2, 3]) {
+        document.querySelector('#scopeToutSelect').value = String(4 + channel);
+        document.querySelector('#scopeSamplePd').value = String(channel % 2);
+        await applyScopeAnalogMonitor();
+        results.push({ channel: (globals[0] >>> 13) - 4, samplePd: (globals[1] >>> 11) & 1, globals: [...globals] });
+      }
+      return { results, writes };
+    });
+    for (const record of monitorChannels.results) {
+      assert.equal(record.samplePd, record.channel % 2);
+      assert.equal(record.globals[0] & 0x1fff, 0x000c);
+      assert.equal(record.globals[1] & 0xb200, 0);
+      assert.equal(record.globals[1] & ~0xba00, 0x0040);
+    }
+    assert.deepEqual(monitorChannels.results.map(item => item.channel), [0, 1, 2, 3]);
+    assert.equal(monitorChannels.writes.length, 8);
     await page.locator('#scopeCaptureType').selectOption('pga');
     assert.match(await page.locator('#scopeCaptureHelp').textContent(), /pga_CH1_G3/);
     assert.equal(await page.locator('#scopeCaptureSaveBtn').isEnabled(), true);

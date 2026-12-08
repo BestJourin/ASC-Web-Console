@@ -5,8 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from t06_batch import BatchStore
-from t06_supply_campaign import prepare_campaign_job
+from asc_test.automation.t06_batch import BatchStore
+from asc_test.automation.t06_supply_campaign import prepare_campaign_job
 
 
 CHIP = {'ch1Ctrl': 0x010d, 'glbCtrl0': 12, 'glbCtrl1': 0, 'pwCtrl': 0x36db}
@@ -55,7 +55,7 @@ class CampaignSupplyPreparationTests(unittest.TestCase):
         self.batch_id = result['batch']['id']
 
     def prepare(self, job_id):
-        with patch('t06_supply_campaign.time.sleep'):
+        with patch('asc_test.automation.t06_supply_campaign.time.sleep'):
             return prepare_campaign_job(self.bridge, self.store,
                 {'type': 'prepare-job', 'protocol': 1, 'batchId': self.batch_id, 'jobId': job_id},
                 self.supply_class, self.generator_class)

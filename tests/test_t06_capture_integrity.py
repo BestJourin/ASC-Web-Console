@@ -8,8 +8,8 @@ import test_t06_baseline as baseline_tests
 import test_scope_bridge as scope_tests
 import test_t06_batch as batch_tests
 from scope_bridge import RigolScope
-from t06_baseline import WaveformReadError, TwoPeriodTrace, _validate_legacy_csv, committed_capture, write_json
-from threshold_encoding import THRESHOLD_ENCODING
+from asc_test.automation.t06_baseline import WaveformReadError, TwoPeriodTrace, _validate_legacy_csv, committed_capture, write_json
+from asc_test.automation.threshold_encoding import THRESHOLD_ENCODING
 
 
 class CaptureIntegrityTests(unittest.TestCase):
@@ -62,7 +62,7 @@ class CaptureIntegrityTests(unittest.TestCase):
 
     def test_new_file_sizes_are_checked_without_scanning_all_csv_rows(self):
         self.new_metadata()
-        with patch('t06_baseline._validate_legacy_csv', side_effect=AssertionError('Do not scan new CSVs')):
+        with patch('asc_test.automation.t06_baseline._validate_legacy_csv', side_effect=AssertionError('Do not scan new CSVs')):
             self.assertEqual(self.read()['code'], 1)
         (self.folder / 'CH4.csv').write_bytes(b'time_s,voltage_V\r\n')
         with self.assertRaisesRegex(ValueError, 'size or point count'):
@@ -111,7 +111,7 @@ class CaptureIntegrityTests(unittest.TestCase):
 
     def test_json_fsync_failure_does_not_publish_success_file(self):
         target = self.folder / 'new_capture.json'
-        with patch('t06_baseline.os.fsync', side_effect=OSError('External disk write failed')):
+        with patch('asc_test.automation.t06_baseline.os.fsync', side_effect=OSError('External disk write failed')):
             with self.assertRaisesRegex(OSError, 'External disk write failed'):
                 write_json(target, {'complete': True})
         self.assertFalse(target.exists())
@@ -122,7 +122,7 @@ class CaptureIntegrityTests(unittest.TestCase):
         traces.writer = (self.folder / 'sync.csv').open('w')
         writer = traces.writer
         writer.write('time_s,voltage_V\n0,0\n')
-        with patch('t06_baseline.os.fsync', side_effect=OSError('Delayed write failed')):
+        with patch('asc_test.automation.t06_baseline.os.fsync', side_effect=OSError('Delayed write failed')):
             with self.assertRaisesRegex(OSError, 'Delayed write failed'):
                 traces.close()
         self.assertTrue(writer.closed)
@@ -134,8 +134,8 @@ class CaptureTransportRetryTests(unittest.TestCase):
         case = baseline_tests.T06BaselineTests('test_complete_sweep_reads_two_periods_and_configures_generator_once')
         self.addCleanup(case.doCleanups)
         with tempfile.TemporaryDirectory() as tmp, \
-                patch('t06_baseline.capture_save_policy', return_value={'version': 1, 'requireScreenshot': True}), \
-                patch('t06_baseline.SCOPE_SCREENSHOT_TIMEOUT_SECONDS', .1):
+                patch('asc_test.automation.t06_baseline.capture_save_policy', return_value={'version': 1, 'requireScreenshot': True}), \
+                patch('asc_test.automation.t06_baseline.SCOPE_SCREENSHOT_TIMEOUT_SECONDS', .1):
             path, messages, *_ = case.capture(Path(tmp), [0], {'type': 'finish'}, last_code=0, screenshot_timeouts=4)
             self.assertEqual(messages[-1]['state'], 'error')
             self.assertEqual(messages[-1]['completed'], 0)
@@ -210,7 +210,7 @@ class CaptureTransportRetryTests(unittest.TestCase):
             return original(scope, **options)
 
         with tempfile.TemporaryDirectory() as tmp:
-            with patch('t06_baseline.TwoPeriodTrace.write', side_effect=OSError('Disk full')):
+            with patch('asc_test.automation.t06_baseline.TwoPeriodTrace.write', side_effect=OSError('Disk full')):
                 with patch.object(RigolScope, 'capture_stopped', count):
                     path, messages, *_ = case.capture(Path(tmp), [0], {'type': 'finish'}, last_code=0)
             self.assertEqual(len(calls), 1)

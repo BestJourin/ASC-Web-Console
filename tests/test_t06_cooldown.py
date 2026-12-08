@@ -7,8 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from t06_batch import BatchStore, serve_t06_batch, validate_batch_child
-from t06_cooldown import (POLICY, cooldown_command, cooldown_status, ensure_cooldown,
+from asc_test.automation.t06_batch import BatchStore, serve_t06_batch, validate_batch_child
+from asc_test.automation.t06_cooldown import (POLICY, cooldown_command, cooldown_status, ensure_cooldown,
                           release_cooldown_lease, require_cooldown_complete)
 from test_t06_batch import CHIP, SCOPE, GENERATOR
 
@@ -35,7 +35,7 @@ class CooldownTests(unittest.TestCase):
         self.calls = []
         self.addCleanup(lambda: [release_cooldown_lease(self.bridge, key) for key in list(getattr(self.bridge, 't06_cooldown_leases', {}))])
         for name, value in [('time.time', lambda: self.time), ('time.monotonic', lambda: self.mono), ('threading.Timer', FakeTimer)]:
-            mocked = patch('t06_cooldown.' + name, value); mocked.start(); self.addCleanup(mocked.stop)
+            mocked = patch('asc_test.automation.t06_cooldown.' + name, value); mocked.start(); self.addCleanup(mocked.stop)
         owner = self
         class Generator:
             def __init__(self, ip, port): owner.calls.append(('connect', ip, port))
